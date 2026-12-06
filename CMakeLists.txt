@@ -1,0 +1,112 @@
+cmake_minimum_required(VERSION 3.28)
+
+project(
+	NavmeshInfoCrashFix
+	VERSION 1.0.0
+	LANGUAGES CXX
+)
+
+option(BUILD_MOD_TESTS "Build standalone host unit tests for navmesh guard logic." ON)
+
+if(MSVC)
+	set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "Embedded")
+	# Upgrade RelWithDebInfo inlining (/Ob1 -> /Ob2) so small C++20/23 atomic wrappers and
+	# guard helpers inline completely while keeping /DEBUG:FULL symbols intact.
+	if(DEFINED CMAKE_CXX_FLAGS_RELWITHDEBINFO)
+		string(REPLACE "/Ob1" "/Ob2" CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO}")
+	endif()
+endif()
+
+# Enforce flat-rim multi-targeting (SE 1.5.97 + AE 1.6.x/1.7.x; VR disabled).
+set(ENABLE_SKYRIM_SE ON CACHE BOOL "" FORCE)
+set(ENABLE_SKYRIM_AE ON CACHE BOOL "" FORCE)
+set(ENABLE_SKYRIM_VR OFF CACHE BOOL "" FORCE)
+set(SKSE_SUPPORT_XBYAK OFF CACHE BOOL "" FORCE)
+set(SKSE_SUPPORT_PATCH_SAFETY ON CACHE BOOL "" FORCE)
+set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
+
+# Locate CommonLibSSE-NG (pinned upstream release v19.0.0) from CLI, environment, local checkout, or package.
+if(NOT DEFINED COMMONLIB_ROOT OR "${COMMONLIB_ROOT}" STREQUAL "")
+	if(DEFINED ENV{COMMONLIB_SSE_PATH} AND NOT "$ENV{COMMONLIB_SSE_PATH}" STREQUAL "")
+		set(COMMONLIB_ROOT "$ENV{COMMONLIB_SSE_PATH}")
+	elseif(DEFINED ENV{SKSE_COMMONLIB_SOURCE_ROOT} AND NOT "$ENV{SKSE_COMMONLIB_SOURCE_ROOT}" STREQUAL "")
+		set(COMMONLIB_ROOT "$ENV{SKSE_COMMONLIB_SOURCE_ROOT}")
+	elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/extern/CommonLibSSE-NG/CMakeLists.txt")
+		set(COMMONLIB_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/extern/CommonLibSSE-NG")
+	endif()
+endif()
+
+if(DEFINED COMMONLIB_ROOT AND NOT "${COMMONLIB_ROOT}" STREQUAL "")
+	if(NOT EXISTS "${COMMONLIB_ROOT}/CMakeLists.txt")
+		message(FATAL_ERROR "COMMONLIB_ROOT does not contain CMakeLists.txt: ${COMMONLIB_ROOT}")
+	endif()
+	add_subdirectory("${COMMONLIB_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/commonlib" EXCLUDE_FROM_ALL)
+	include("${COMMONLIB_ROOT}/cmake/CommonLibSSE.cmake")
+else()
+	find_package(CommonLibSSE CONFIG REQUIRED)
+endif()
+
+add_commonlibsse_plugin(
+	"${PROJECT_NAME}"
+	NAME "${PROJECT_NAME}"
+	AUTHOR "DoK"
+	VERSION "${PROJECT_VERSION}"
+	USE_ADDRESS_LIBRARY
+	SOURCES
+		include/Hooks.h
+		include/NavmeshGuardLogic.h
+		include/PCH.h
+		src/Hooks.cpp
+		src/Plugin.cpp
+)
+
+target_include_directories(
+	"${PROJECT_NAME}"
+	PRIVATE
+		"${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+
+target_compile_features("${PROJECT_NAME}" PRIVATE cxx_std_23)
+target_precompile_headers("${PROJECT_NAME}" PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include/PCH.h")
+
+if(MSVC)
+	target_compile_options(
+		"${PROJECT_NAME}"
+		PRIVATE
+			/permissive-
+			/Zc:preprocessor
+			/EHsc
+			/W4
+			/WX
+			/Z7
+			/external:anglebrackets
+			/external:W0
+	)
+	target_link_options(
+		"${PROJECT_NAME}"
+		PRIVATE
+			/DEBUG:FULL
+			/OPT:REF
+			/OPT:ICF
+			/INCREMENTAL:NO
+	)
+endif()
+
+if(BUILD_MOD_TESTS)
+	enable_testing()
+	add_executable(
+		NavmeshGuardTests
+		tests/NavmeshGuardTests.cpp
+		include/NavmeshGuardLogic.h
+	)
+	target_include_directories(
+		NavmeshGuardTests
+		PRIVATE
+			"${CMAKE_CURRENT_SOURCE_DIR}/include"
+	)
+	target_compile_features(NavmeshGuardTests PRIVATE cxx_std_23)
+	if(MSVC)
+		target_compile_options(NavmeshGuardTests PRIVATE /permissive- /EHsc /W4 /WX /Z7)
+	endif()
+	add_test(NAME NavmeshGuardTests COMMAND NavmeshGuardTests)
+endif()
