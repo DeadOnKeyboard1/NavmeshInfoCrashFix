@@ -1,8 +1,12 @@
 cmake_minimum_required(VERSION 3.28)
 
+if(POLICY CMP0135)
+	cmake_policy(SET CMP0135 NEW)
+endif()
+
 project(
 	NavmeshInfoCrashFix
-	VERSION 1.0.0
+	VERSION 2.0.0
 	LANGUAGES CXX
 )
 
@@ -67,6 +71,7 @@ target_include_directories(
 )
 
 target_compile_features("${PROJECT_NAME}" PRIVATE cxx_std_23)
+target_compile_definitions("${PROJECT_NAME}" PRIVATE NOMINMAX)
 target_precompile_headers("${PROJECT_NAME}" PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include/PCH.h")
 
 if(MSVC)
@@ -78,7 +83,6 @@ if(MSVC)
 			/EHsc
 			/W4
 			/WX
-			/Z7
 			/external:anglebrackets
 			/external:W0
 	)
@@ -86,9 +90,21 @@ if(MSVC)
 		"${PROJECT_NAME}"
 		PRIVATE
 			/DEBUG:FULL
+			/PDBALTPATH:%_PDB%
 			/OPT:REF
 			/OPT:ICF
 			/INCREMENTAL:NO
+	)
+endif()
+
+# Copy default INI alongside the built DLL so build outputs are deployment-ready.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${PROJECT_NAME}.ini")
+	add_custom_command(
+		TARGET "${PROJECT_NAME}" POST_BUILD
+		COMMAND ${CMAKE_COMMAND} -E copy_if_different
+			"${CMAKE_CURRENT_SOURCE_DIR}/${PROJECT_NAME}.ini"
+			"$<TARGET_FILE_DIR:${PROJECT_NAME}>/${PROJECT_NAME}.ini"
+		COMMENT "Copying ${PROJECT_NAME}.ini next to built DLL"
 	)
 endif()
 
@@ -105,8 +121,9 @@ if(BUILD_MOD_TESTS)
 			"${CMAKE_CURRENT_SOURCE_DIR}/include"
 	)
 	target_compile_features(NavmeshGuardTests PRIVATE cxx_std_23)
+	target_compile_definitions(NavmeshGuardTests PRIVATE NOMINMAX)
 	if(MSVC)
-		target_compile_options(NavmeshGuardTests PRIVATE /permissive- /EHsc /W4 /WX /Z7)
+		target_compile_options(NavmeshGuardTests PRIVATE /permissive- /Zc:preprocessor /EHsc /W4 /WX)
 	endif()
 	add_test(NAME NavmeshGuardTests COMMAND NavmeshGuardTests)
 endif()

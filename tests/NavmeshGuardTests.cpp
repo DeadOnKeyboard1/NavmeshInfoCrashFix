@@ -8,6 +8,7 @@
 #include <iostream>
 #include <thread>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -359,6 +360,72 @@ namespace
 		return true;
 	}
 
+	bool TestAtomicQuarantineBloomFilter()
+	{
+		NavmeshGuard::AtomicQuarantineBloomFilter bloom{};
+		REQUIRE(!bloom.MayContain(0));
+		REQUIRE(!bloom.MayContain(0x0007FF1C));
+
+		bloom.Insert(0);
+		REQUIRE(!bloom.MayContain(0));
+
+		const std::array<std::uint32_t, 5> quarantined{
+			0x0007FF1Cu, 0x05001234u, 0xFE00A801u, 0x02045678u, 0x1A000999u
+		};
+		for (const auto id : quarantined) {
+			bloom.Insert(id);
+		}
+		// Zero false negatives guaranteed for all inserted IDs.
+		for (const auto id : quarantined) {
+			REQUIRE(bloom.MayContain(id));
+		}
+
+		// Vast majority of unrelated IDs must fast-reject without locking.
+		std::size_t falsePositives = 0;
+		constexpr std::size_t kSampleSize = 2000;
+		for (std::uint32_t i = 1; i <= kSampleSize; ++i) {
+			const std::uint32_t probe = 0x30000000u + i;
+			if (bloom.MayContain(probe)) {
+				++falsePositives;
+			}
+		}
+		REQUIRE(falsePositives < kSampleSize / 20);  // < 5% false positive ceiling for 5 entries
+
+		// Rebuilding after removing an ID keeps remaining IDs intact and clears removed ones.
+		std::unordered_set<std::uint32_t> remaining{ 0x05001234u, 0xFE00A801u };
+		bloom.RebuildFrom(remaining);
+		REQUIRE(bloom.MayContain(0x05001234u));
+		REQUIRE(bloom.MayContain(0xFE00A801u));
+
+		bloom.Clear();
+		REQUIRE(!bloom.MayContain(0x05001234u));
+		REQUIRE(!bloom.MayContain(0xFE00A801u));
+
+		// Concurrent insert + lookup stress check.
+		std::atomic<bool> ok{ true };
+		bloom.Insert(0x00ABCDEFu);
+		std::thread writer([&]() {
+			for (std::uint32_t i = 1; i <= 32; ++i) {
+				bloom.Insert(0x40000000u + i);
+			}
+		});
+		std::thread reader([&]() {
+			for (int iter = 0; iter < 5000; ++iter) {
+				if (!bloom.MayContain(0x00ABCDEFu)) {
+					ok.store(false, std::memory_order_relaxed);
+					break;
+				}
+			}
+		});
+		writer.join();
+		reader.join();
+		REQUIRE(ok.load());
+		for (std::uint32_t i = 1; i <= 32; ++i) {
+			REQUIRE(bloom.MayContain(0x40000000u + i));
+		}
+		return true;
+	}
+
 	bool TestReportedNavmeshTracker()
 	{
 		NavmeshGuard::ReportedNavmeshTracker tracker;
@@ -477,6 +544,17 @@ namespace
 		const auto afterPurge = capTracker.RecordDetection(0x30000002);
 		REQUIRE(afterPurge.shouldLog);
 		REQUIRE(!afterPurge.logLimitReachedNow);
+
+		// Regression test: RecordDetection(0) right after ResetHudAlerts() must NOT resurrect
+		// a stale FormID sitting in hudIds_[0] from the previous save/load session.
+		NavmeshGuard::ReportedNavmeshTracker staleHudTracker;
+		const auto prevSession = staleHudTracker.RecordDetection(0x0007FF1Cu);
+		REQUIRE(prevSession.shouldNotifyHud);
+		staleHudTracker.ResetHudAlerts();
+		const auto zeroAfterReset = staleHudTracker.RecordDetection(0);
+		REQUIRE(zeroAfterReset.shouldNotifyHud);
+		const auto sameFormAfterZero = staleHudTracker.RecordDetection(0x0007FF1Cu);
+		REQUIRE(sameFormAfterZero.shouldNotifyHud);
 		return true;
 	}
 
@@ -504,18 +582,18 @@ namespace
 		REQUIRE(NavmeshGuard::FormatPluginForHud("My Cool Plugin.esp", 11) == "My Cool...");
 
 		const std::string withPlugin = NavmeshGuard::FormatHudNotification(0x0007FF1C, "JK's Sinderion's Field Laboratory.esp");
-		REQUIRE(withPlugin == "NavmeshInfoCrashFix: Defektes NavMesh 0x0007FF1C (JK's Sinderion's Field Laboratory.esp) - siehe SKSE-Log");
+		REQUIRE(withPlugin == "NavmeshInfoCrashFix: Broken NavMesh 0x0007FF1C (JK's Sinderion's Field Laboratory.esp) - see SKSE log");
 
 		const std::string overlongPlugin = NavmeshGuard::FormatHudNotification(
 			0x0007FF1C,
 			"Extremely Long Skyrim Special Edition Modification Plugin Example.esp");
-		REQUIRE(overlongPlugin == "NavmeshInfoCrashFix: Defektes NavMesh 0x0007FF1C (Extremely Long Skyrim Special Edition Modific...) - siehe SKSE-Log");
+		REQUIRE(overlongPlugin == "NavmeshInfoCrashFix: Broken NavMesh 0x0007FF1C (Extremely Long Skyrim Special Edition Modific...) - see SKSE log");
 
 		const std::string withoutPlugin = NavmeshGuard::FormatHudNotification(0x0007FF1C, "");
-		REQUIRE(withoutPlugin == "NavmeshInfoCrashFix: Defektes NavMesh 0x0007FF1C - siehe SKSE-Log");
+		REQUIRE(withoutPlugin == "NavmeshInfoCrashFix: Broken NavMesh 0x0007FF1C - see SKSE log");
 
 		const std::string zeroId = NavmeshGuard::FormatHudNotification(0, "Skyrim.esm");
-		REQUIRE(zeroId == "NavmeshInfoCrashFix: Defektes NavMesh abgefangen - siehe SKSE-Log");
+		REQUIRE(zeroId == "NavmeshInfoCrashFix: Intercepted broken NavMesh - see SKSE log");
 
 		REQUIRE(NavmeshGuard::FormatExteriorLocation(false, false, 0, 0, "", 0) == ", interior");
 		REQUIRE(NavmeshGuard::FormatExteriorLocation(false, true, 10, -20, "Tamriel", 0x3C) == ", interior");
@@ -532,6 +610,7 @@ namespace
 			NavmeshGuard::FormatExteriorLocation(true, false, 0, 0, "", 0) ==
 			", worldspace=\"<unknown>\"");
 		REQUIRE(NavmeshGuard::SanitizeSingleLine(" \r\n\tCell\n\"Name\"\t \0junk"sv) == "Cell \"Name\"");
+		REQUIRE(NavmeshGuard::SanitizeSingleLine("\x01\x02Lead\x03\x04Mid\x7F") == "Lead Mid");
 		REQUIRE(NavmeshGuard::SanitizeLogField(" \r\n\tCell\n\"Name\"\t \0junk"sv) == "Cell 'Name'");
 		REQUIRE(
 			NavmeshGuard::FormatExteriorLocation(true, true, -3, 19, "Bad\"World\nName", 0x3C) ==
@@ -597,6 +676,471 @@ namespace
 		REQUIRE(workersOk.load());
 		return true;
 	}
+
+	bool TestStartupScanIniParser()
+	{
+		const auto defaults = NavmeshGuard::ParseStartupScanIni("");
+		REQUIRE(defaults.enabled);
+		REQUIRE(defaults.notifyHud);
+
+		const auto disabledBoth = NavmeshGuard::ParseStartupScanIni(
+			"; header comment\r\n"
+			"[OtherSection]\r\n"
+			"bEnabled = true\r\n"
+			"[startupscan]\r\n"
+			"benabled = FALSE # disable scan\r\n"
+			"BNOTIFYHUD = off ; disable hud\r\n");
+		REQUIRE(!disabledBoth.enabled);
+		REQUIRE(!disabledBoth.notifyHud);
+
+		const auto mixedValidInvalid = NavmeshGuard::ParseStartupScanIni(
+			"[StartupScan]\n"
+			"bEnabled = 0\n"
+			"bNotifyHud = not_a_bool\n");
+		REQUIRE(!mixedValidInvalid.enabled);
+		REQUIRE(mixedValidInvalid.notifyHud);
+
+		const auto reenabled = NavmeshGuard::ParseStartupScanIni(
+			"[StartupScan]\n"
+			"bEnabled = yes\n"
+			"bNotifyHud = 1\n");
+		REQUIRE(reenabled.enabled);
+		REQUIRE(reenabled.notifyHud);
+
+		REQUIRE(defaults.repairBrokenPortals);
+
+		// UTF-8 BOM emitted by Windows Notepad must not break [StartupScan] section matching.
+		const auto bomIni = NavmeshGuard::ParseStartupScanIni(
+			"\xEF\xBB\xBF[StartupScan]\r\n"
+			"bEnabled = false\r\n"
+			"bRepairBrokenPortals = 0\r\n"
+			"bNotifyHud = false\r\n");
+		REQUIRE(!bomIni.enabled);
+		REQUIRE(!bomIni.repairBrokenPortals);
+		REQUIRE(!bomIni.notifyHud);
+		return true;
+	}
+
+	bool TestValidateNavmeshStructure()
+	{
+		using NavmeshGuard::NavmeshDefectKind;
+		using NavmeshGuard::NavmeshGridHeader;
+		using NavmeshGuard::NavmeshPoint3;
+		using NavmeshGuard::NavmeshTriangleData;
+		using NavmeshGuard::ValidateNavmeshSnapshot;
+
+		const std::array<NavmeshPoint3, 4> validVerts{
+			NavmeshPoint3{ 0.0f, 0.0f, 0.0f },
+			NavmeshPoint3{ 100.0f, 0.0f, 0.0f },
+			NavmeshPoint3{ 0.0f, 100.0f, 0.0f },
+			NavmeshPoint3{ 100.0f, 100.0f, 0.0f },
+		};
+		const std::array<NavmeshTriangleData, 2> validTris{
+			NavmeshTriangleData{ { 0, 1, 2 }, { 0xFFFF, 1, 0 }, 0b100u },  // edge 2 links to extraEdgeInfo[0]
+			NavmeshTriangleData{ { 1, 3, 2 }, { 0xFFFF, 0xFFFF, 0 }, 0u },
+		};
+		const std::array<std::uint16_t, 1> doorTris{ 1 };
+		const std::array<std::uint16_t, 2> cell0{ 0, 1 };
+		const std::array<std::span<const std::uint16_t>, 1> gridCells{ cell0 };
+		const NavmeshGridHeader validGrid{
+			1,
+			NavmeshPoint3{ 0.0f, 0.0f, 0.0f },
+			NavmeshPoint3{ 100.0f, 100.0f, 0.0f },
+			1
+		};
+
+		const auto ok = ValidateNavmeshSnapshot(validVerts, validTris, 1, doorTris, validGrid, gridCells);
+		REQUIRE(ok.IsValid());
+		REQUIRE(ok.defect == NavmeshDefectKind::kNone);
+
+		const std::array<NavmeshPoint3, 2> twoVerts{ validVerts[0], validVerts[1] };
+		REQUIRE(ValidateNavmeshSnapshot(twoVerts, validTris, 1, doorTris, validGrid, gridCells).defect ==
+		        NavmeshDefectKind::kTooFewVertices);
+
+		REQUIRE(ValidateNavmeshSnapshot(validVerts, {}, 1, {}, validGrid, {}).defect ==
+		        NavmeshDefectKind::kEmptyTriangles);
+
+		auto nanVerts = validVerts;
+		nanVerts[2].z = std::numeric_limits<float>::quiet_NaN();
+		REQUIRE(ValidateNavmeshSnapshot(nanVerts, validTris, 1, doorTris, validGrid, gridCells).defect ==
+		        NavmeshDefectKind::kInvalidVertexCoordinate);
+
+		auto extremeVerts = validVerts;
+		extremeVerts[1].y = 2.0e14f;
+		REQUIRE(ValidateNavmeshSnapshot(extremeVerts, validTris, 1, doorTris, validGrid, gridCells).defect ==
+		        NavmeshDefectKind::kInvalidVertexCoordinate);
+
+		auto badVtxTris = validTris;
+		badVtxTris[0].vertices[2] = 9;
+		const auto badVtxRes = ValidateNavmeshSnapshot(validVerts, badVtxTris, 1, doorTris, validGrid, gridCells);
+		REQUIRE(badVtxRes.defect == NavmeshDefectKind::kOutOfBoundsVertexIndex);
+		REQUIRE(badVtxRes.FormatReason().find("index=9") != std::string::npos);
+
+		auto badLinkTris = validTris;
+		badLinkTris[0].triangles[2] = 1;  // extraEdgeInfo count is 1
+		REQUIRE(ValidateNavmeshSnapshot(validVerts, badLinkTris, 1, doorTris, validGrid, gridCells).defect ==
+		        NavmeshDefectKind::kOutOfBoundsEdgeLink);
+
+		auto badNeighborTris = validTris;
+		badNeighborTris[1].triangles[0] = 2;  // triangles count is 2
+		REQUIRE(ValidateNavmeshSnapshot(validVerts, badNeighborTris, 1, doorTris, validGrid, gridCells).defect ==
+		        NavmeshDefectKind::kOutOfBoundsNeighborTriangle);
+
+		const std::array<std::uint16_t, 1> badDoorTris{ 2 };
+		REQUIRE(ValidateNavmeshSnapshot(validVerts, validTris, 1, badDoorTris, validGrid, gridCells).defect ==
+		        NavmeshDefectKind::kOutOfBoundsDoorTriangle);
+
+		const NavmeshGridHeader zeroGrid{ 0, {}, {}, 0 };
+		REQUIRE(ValidateNavmeshSnapshot(validVerts, validTris, 1, doorTris, zeroGrid, {}).defect ==
+		        NavmeshDefectKind::kMissingMeshGrid);
+
+		const NavmeshGridHeader invertedBounds{
+			1,
+			NavmeshPoint3{ 200.0f, 0.0f, 0.0f },
+			NavmeshPoint3{ 100.0f, 100.0f, 0.0f },
+			1
+		};
+		REQUIRE(ValidateNavmeshSnapshot(validVerts, validTris, 1, doorTris, invertedBounds, gridCells).defect ==
+		        NavmeshDefectKind::kInvalidGridBounds);
+
+		const NavmeshGridHeader excessiveGrid{ 8192, validGrid.boundsMin, validGrid.boundsMax, 1 };
+		const auto excessiveRes = ValidateNavmeshSnapshot(validVerts, validTris, 1, doorTris, excessiveGrid, gridCells);
+		REQUIRE(excessiveRes.defect == NavmeshDefectKind::kExcessiveGridSize);
+		REQUIRE(excessiveRes.FormatReason().find("gridSize=8192") != std::string::npos);
+
+		const NavmeshGridHeader mismatchGrid{ 2, validGrid.boundsMin, validGrid.boundsMax, 1 };
+		REQUIRE(ValidateNavmeshSnapshot(validVerts, validTris, 1, doorTris, mismatchGrid, gridCells).defect ==
+		        NavmeshDefectKind::kMeshGridCellCountMismatch);
+
+		const std::array<std::uint16_t, 2> badCell0{ 0, 5 };
+		const std::array<std::span<const std::uint16_t>, 1> badGridCells{ badCell0 };
+		const auto badGridTriRes =
+			ValidateNavmeshSnapshot(validVerts, validTris, 1, doorTris, validGrid, badGridCells);
+		REQUIRE(badGridTriRes.defect == NavmeshDefectKind::kOutOfBoundsGridTriangle);
+		REQUIRE(badGridTriRes.FormatReason().find("tri=5") != std::string::npos);
+
+		return true;
+	}
+
+	bool TestLeafFunctionEntryInspection()
+	{
+		static constexpr std::array<std::byte, 16> kExpectedPrologue{
+			std::byte{ 0x8B }, std::byte{ 0x02 },
+			std::byte{ 0x89 }, std::byte{ 0x01 },
+			std::byte{ 0x8B }, std::byte{ 0x42 }, std::byte{ 0x04 },
+			std::byte{ 0x89 }, std::byte{ 0x41 }, std::byte{ 0x04 },
+			std::byte{ 0x8B }, std::byte{ 0x42 }, std::byte{ 0x08 },
+			std::byte{ 0x89 }, std::byte{ 0x41 }, std::byte{ 0x08 },
+		};
+		constexpr std::uintptr_t kEntryAddr = 0x1411B68B0ULL;
+
+		const auto exact = NavmeshGuard::InspectLeafFunctionEntry(kExpectedPrologue, kEntryAddr, kExpectedPrologue);
+		REQUIRE(exact.kind == NavmeshGuard::CallSiteMatchKind::kExactTarget);
+		REQUIRE(exact.target == kEntryAddr);
+
+		std::array<std::byte, 16> relJmpBytes = kExpectedPrologue;
+		relJmpBytes[0] = std::byte{ 0xE9 };
+		const std::int32_t disp = 0x00024000;
+		std::memcpy(relJmpBytes.data() + 1, &disp, sizeof(disp));
+		const auto chainedRel = NavmeshGuard::InspectLeafFunctionEntry(relJmpBytes, kEntryAddr, kExpectedPrologue);
+		REQUIRE(chainedRel.kind == NavmeshGuard::CallSiteMatchKind::kChainedTarget);
+		REQUIRE(chainedRel.target == kEntryAddr + 5 + disp);
+
+		std::array<std::byte, 16> absRelay{
+			std::byte{ 0xFF }, std::byte{ 0x25 },
+			std::byte{ 0x00 }, std::byte{ 0x00 }, std::byte{ 0x00 }, std::byte{ 0x00 },
+		};
+		const std::uintptr_t hookAddr = 0x7FFA12345678ULL;
+		std::memcpy(absRelay.data() + 6, &hookAddr, sizeof(hookAddr));
+		const auto chainedAbs = NavmeshGuard::InspectLeafFunctionEntry(absRelay, kEntryAddr, kExpectedPrologue);
+		REQUIRE(chainedAbs.kind == NavmeshGuard::CallSiteMatchKind::kChainedTarget);
+		REQUIRE(chainedAbs.target == hookAddr);
+
+		// 6-byte RIP-relative indirect relay (Detours / SafetyHook): FF 25 <non-zero disp32>
+		std::array<std::byte, 16> ripIndirectRelay{
+			std::byte{ 0xFF }, std::byte{ 0x25 },
+			std::byte{ 0x20 }, std::byte{ 0x10 }, std::byte{ 0x00 }, std::byte{ 0x00 },
+		};
+		const auto chainedIndirect = NavmeshGuard::InspectLeafFunctionEntry(ripIndirectRelay, kEntryAddr, kExpectedPrologue);
+		REQUIRE(chainedIndirect.kind == NavmeshGuard::CallSiteMatchKind::kChainedIndirectSlot);
+		REQUIRE(chainedIndirect.target == kEntryAddr + 6 + 0x1020);
+
+		std::array<std::byte, 16> badBytes = kExpectedPrologue;
+		badBytes[0] = std::byte{ 0xCC };
+		REQUIRE(NavmeshGuard::InspectLeafFunctionEntry(badBytes, kEntryAddr, kExpectedPrologue).kind ==
+		        NavmeshGuard::CallSiteMatchKind::kMismatch);
+		return true;
+	}
+
+	bool TestExtendedHudFormatting()
+	{
+		REQUIRE(
+			NavmeshGuard::FormatHudNotificationWithReason(0, "Test.esp", "anything") ==
+			"NavmeshInfoCrashFix: Intercepted broken NavMesh - see SKSE log");
+		REQUIRE(
+			NavmeshGuard::FormatHudNotificationWithReason(0x0007FF1C, "BrokenMod.esp", "missing meshGrid") ==
+			"NavmeshInfoCrashFix: Broken NavMesh 0x0007FF1C (BrokenMod.esp, missing meshGrid) - see SKSE log");
+		const auto longReason = NavmeshGuard::FormatHudNotificationWithReason(
+			0x0007FF1C,
+			"BrokenMod.esp",
+			"very long structural failure reason exceeding the maximum hud suffix width");
+		REQUIRE(longReason.find("...") != std::string::npos);
+
+		// Ensure UTF-8 multibyte boundaries are preserved when truncating reasons too:
+		// 32 ASCII bytes followed by 2-byte UTF-8 'ä' (\xC3\xA4) + "tail" (38 bytes > kHudReasonMaxLen 36).
+		// Cut at 33 lands on continuation byte \xA4 and must back up cleanly to byte 32 before "...".
+		const std::string utf8Reason = "01234567890123456789012345678901\xC3\xA4" "tail";
+		const auto utf8Toast = NavmeshGuard::FormatHudNotificationWithReason(0x0007FF1C, "Mod.esp", utf8Reason);
+		REQUIRE(
+			utf8Toast ==
+			"NavmeshInfoCrashFix: Broken NavMesh 0x0007FF1C (Mod.esp, 01234567890123456789012345678901...) - see SKSE log");
+
+		REQUIRE(NavmeshGuard::FormatStartupScanHudSummary(0).empty());
+		REQUIRE(
+			NavmeshGuard::FormatStartupScanHudSummary(1) ==
+			"NavmeshInfoCrashFix: Startup scan safeguarded 1 broken NavMesh - see SKSE log");
+		REQUIRE(
+			NavmeshGuard::FormatStartupScanHudSummary(4) ==
+			"NavmeshInfoCrashFix: Startup scan safeguarded 4 broken NavMeshes - see SKSE log");
+		return true;
+	}
+	bool TestLockFreeQuarantineLookup()
+	{
+		NavmeshGuard::LockFreeQuarantineLookup lookup{};
+		REQUIRE(!lookup.HasEntries());
+		REQUIRE(lookup.TryContains(0) == std::optional<bool>{ false });
+		REQUIRE(lookup.TryContains(0x0007FF1C) == std::optional<bool>{ false });
+
+		std::unordered_set<std::uint32_t> ids{ 0x05001234u, 0x0007FF1Cu, 0xFE00A801u, 0x02045678u };
+		lookup.SyncFrom(ids);
+		REQUIRE(lookup.HasEntries());
+		for (const auto id : ids) {
+			REQUIRE(lookup.TryContains(id) == std::optional<bool>{ true });
+		}
+		// Unrelated IDs must resolve deterministically to false (never nullopt) when <= 64 entries.
+		for (std::uint32_t i = 1; i <= 500; ++i) {
+			REQUIRE(lookup.TryContains(0x60000000u + i) == std::optional<bool>{ false });
+		}
+
+		// Removing an entry updates both Bloom and sorted inline table cleanly.
+		ids.erase(0x0007FF1Cu);
+		lookup.SyncFrom(ids);
+		REQUIRE(lookup.TryContains(0x0007FF1Cu) == std::optional<bool>{ false });
+		REQUIRE(lookup.TryContains(0x05001234u) == std::optional<bool>{ true });
+
+		// Overflow (>64 IDs): inline IDs return true; bloom-hit non-inline IDs signal nullopt for mutex fallback.
+		std::unordered_set<std::uint32_t> largeSet;
+		for (std::uint32_t i = 1; i <= 80; ++i) {
+			largeSet.insert(0x70000000u + i);
+		}
+		lookup.SyncFrom(largeSet);
+		std::size_t trueCount = 0;
+		std::size_t fallbackCount = 0;
+		for (const auto id : largeSet) {
+			const auto res = lookup.TryContains(id);
+			REQUIRE(res != std::optional<bool>{ false });  // Zero false negatives!
+			if (res == std::optional<bool>{ true }) {
+				++trueCount;
+			} else {
+				++fallbackCount;
+			}
+		}
+		REQUIRE(trueCount == NavmeshGuard::LockFreeQuarantineLookup::kInlineCapacity);
+		REQUIRE(fallbackCount == 80 - NavmeshGuard::LockFreeQuarantineLookup::kInlineCapacity);
+
+		// Concurrent SyncFrom + TryContains stress test.
+		std::atomic<bool> ok{ true };
+		std::unordered_set<std::uint32_t> base{ 0x00ABCDEFu };
+		lookup.SyncFrom(base);
+		std::thread writer([&]() {
+			std::unordered_set<std::uint32_t> cur = base;
+			for (std::uint32_t i = 1; i <= 40; ++i) {
+				cur.insert(0x80000000u + i);
+				lookup.SyncFrom(cur);
+			}
+		});
+		std::thread reader([&]() {
+			for (int iter = 0; iter < 10000; ++iter) {
+				const auto r = lookup.TryContains(0x00ABCDEFu);
+				if (r == std::optional<bool>{ false }) {
+					ok.store(false, std::memory_order_relaxed);
+					break;
+				}
+			}
+		});
+		writer.join();
+		reader.join();
+		REQUIRE(ok.load());
+
+		lookup.Clear();
+		REQUIRE(!lookup.HasEntries());
+		REQUIRE(lookup.TryContains(0x00ABCDEFu) == std::optional<bool>{ false });
+		return true;
+	}
+	bool TestFastHeaderCoverClosedDoorsAndPortalSanitization()
+	{
+		using NavmeshGuard::NavmeshDefectKind;
+		using NavmeshGuard::NavmeshEdgePortalEntry;
+		using NavmeshGuard::NavmeshGridHeader;
+		using NavmeshGuard::NavmeshHeaderDefect;
+		using NavmeshGuard::NavmeshPoint3;
+		using NavmeshGuard::NavmeshTriangleData;
+		using NavmeshGuard::RepairedPortalEdge;
+
+		// 1. O(1) header sanity check
+		REQUIRE(NavmeshGuard::ValidateNavmeshHeaderFast(4, true, 2, true, 1, true) == NavmeshHeaderDefect::kNone);
+		REQUIRE(NavmeshGuard::ValidateNavmeshHeaderFast(2, true, 2, true, 1, true) == NavmeshHeaderDefect::kTooFewVertices);
+		REQUIRE(NavmeshGuard::ValidateNavmeshHeaderFast(4, false, 2, true, 1, true) == NavmeshHeaderDefect::kNullVertexBuffer);
+		REQUIRE(NavmeshGuard::ValidateNavmeshHeaderFast(4, true, 0, true, 1, true) == NavmeshHeaderDefect::kEmptyTriangles);
+		REQUIRE(NavmeshGuard::ValidateNavmeshHeaderFast(4, true, 2, false, 1, true) == NavmeshHeaderDefect::kNullTriangleBuffer);
+		REQUIRE(NavmeshGuard::ValidateNavmeshHeaderFast(4, true, 2, true, 0, true) == NavmeshHeaderDefect::kMissingMeshGrid);
+		REQUIRE(NavmeshGuard::ValidateNavmeshHeaderFast(4, true, 2, true, 1, false) == NavmeshHeaderDefect::kNullMeshGridData);
+		REQUIRE(NavmeshGuard::NavmeshHeaderDefectLabel(NavmeshHeaderDefect::kMissingMeshGrid) == "missing meshGrid");
+
+		// 2. Extended structural validation (closedDoors + coverTriangles)
+		const std::array<NavmeshPoint3, 4> verts{
+			NavmeshPoint3{ 0.0f, 0.0f, 0.0f },
+			NavmeshPoint3{ 100.0f, 0.0f, 0.0f },
+			NavmeshPoint3{ 0.0f, 100.0f, 0.0f },
+			NavmeshPoint3{ 100.0f, 100.0f, 0.0f },
+		};
+		std::array<NavmeshTriangleData, 2> tris{
+			NavmeshTriangleData{ { 0, 1, 2 }, { 0, 1, 2 }, 0b111u },  // edges 0,1,2 linked to extraEdgeInfo[0..2]
+			NavmeshTriangleData{ { 1, 3, 2 }, { 0xFFFF, 0xFFFF, 0 }, 0u },
+		};
+		const std::array<std::uint16_t, 1> doorTris{ 1 };
+		const std::array<std::uint16_t, 1> goodClosed{ 0 };
+		const std::array<std::uint16_t, 1> badClosed{ 2 };
+		const std::array<std::uint16_t, 1> goodCover{ 1 };
+		const std::array<std::uint16_t, 1> badCover{ 7 };
+		const std::array<std::uint16_t, 2> cell0{ 0, 1 };
+		const NavmeshGridHeader            grid{ 1, { 0.0f, 0.0f, 0.0f }, { 100.0f, 100.0f, 0.0f }, 1 };
+
+		auto runFull = [&](std::span<const std::uint16_t> a_closed, std::span<const std::uint16_t> a_cover) {
+			return NavmeshGuard::ValidateNavmeshStructureFull(
+				verts.size(),
+				[&](std::size_t i) noexcept { return verts[i]; },
+				tris.size(),
+				[&](std::size_t i) noexcept { return tris[i]; },
+				3,
+				doorTris.size(),
+				[&](std::size_t i) noexcept { return doorTris[i]; },
+				a_closed.size(),
+				[&](std::size_t i) noexcept { return a_closed[i]; },
+				a_cover.size(),
+				[&](std::size_t i) noexcept { return a_cover[i]; },
+				grid,
+				[&](std::size_t, auto&& visit) noexcept {
+					for (auto tri : cell0) {
+						visit(tri);
+					}
+				});
+		};
+
+		REQUIRE(runFull(goodClosed, goodCover).IsValid());
+		const auto closedFail = runFull(badClosed, goodCover);
+		REQUIRE(closedFail.defect == NavmeshDefectKind::kOutOfBoundsClosedDoorTriangle);
+		REQUIRE(closedFail.FormatReason().find("closedDoor=0") != std::string::npos);
+
+		const auto coverFail = runFull(goodClosed, badCover);
+		REQUIRE(coverFail.defect == NavmeshDefectKind::kOutOfBoundsCoverTriangle);
+		REQUIRE(coverFail.FormatReason().find("tri=7") != std::string::npos);
+
+		// 3. Surgical cross-mesh portal sanitization
+		// extra[0]: healthy kPortal to 0x1000 tri 3
+		// extra[1]: broken kPortal to 0x2000 tri 999 (OOB)
+		// extra[2]: kLedgeUp (type=1, non-portal) — must NEVER be touched
+		const std::array<NavmeshEdgePortalEntry, 3> extra{
+			NavmeshEdgePortalEntry{ 0u, 0x00001000u, 3u },
+			NavmeshEdgePortalEntry{ 0u, 0x00002000u, 999u },
+			NavmeshEdgePortalEntry{ 1u, 0x00000000u, 999u },
+		};
+		std::vector<RepairedPortalEdge> repaired;
+		const std::size_t               count = NavmeshGuard::SanitizeNavmeshPortalEdges(
+			tris.size(),
+			[&](std::size_t i) noexcept { return tris[i]; },
+			extra.size(),
+			[&](std::size_t i) noexcept { return extra[i]; },
+			[](std::uint32_t targetId, std::uint16_t targetTri) noexcept -> std::string_view {
+				if (targetId == 0x00002000u && targetTri >= 10u) {
+					return "out-of-bounds target portal triangle";
+				}
+				return {};
+			},
+			[&](std::size_t triIdx, std::uint8_t edge) noexcept {
+				tris[triIdx].triangleFlags = static_cast<std::uint16_t>(
+					tris[triIdx].triangleFlags & ~static_cast<std::uint16_t>(1u << edge));
+				tris[triIdx].triangles[edge] = NavmeshGuard::kNoNeighborTriangle;
+			},
+			[&](const RepairedPortalEdge& r, std::string_view) {
+				repaired.push_back(r);
+			});
+
+		REQUIRE(count == 1);
+		REQUIRE(repaired.size() == 1);
+		REQUIRE(repaired[0].triangleIndex == 0 && repaired[0].edgeIndex == 1 && repaired[0].targetMeshId == 0x00002000u);
+		// Edge 0 (healthy portal) and Edge 2 (kLedgeUp) must remain intact; Edge 1 cleared to 0xFFFF.
+		REQUIRE(tris[0].triangles[0] == 0);
+		REQUIRE(tris[0].triangles[1] == NavmeshGuard::kNoNeighborTriangle);
+		REQUIRE(tris[0].triangles[2] == 2);
+		REQUIRE(tris[0].triangleFlags == 0b101u);
+
+		// 4. Header + structural uint16 triangle limit & grid section length checks
+		REQUIRE(NavmeshGuard::ValidateNavmeshHeaderFast(4, true, 0x10000u, true, 1, true) == NavmeshHeaderDefect::kTooManyTriangles);
+		REQUIRE(NavmeshGuard::NavmeshHeaderDefectLabel(NavmeshHeaderDefect::kTooManyTriangles) == "triangle count exceeds uint16 limit");
+		const auto tooManyRes = NavmeshGuard::ValidateNavmeshStructure(
+			verts.size(),
+			[&](std::size_t i) noexcept { return verts[i]; },
+			0x10000u,
+			[&](std::size_t) noexcept { return tris[0]; },
+			0,
+			0,
+			[](std::size_t) noexcept { return std::uint16_t{ 0 }; },
+			grid,
+			[](std::size_t, auto&&) noexcept {});
+		REQUIRE(tooManyRes.defect == NavmeshDefectKind::kTooManyTriangles);
+		REQUIRE(tooManyRes.FormatReason().find("max=65535") != std::string::npos);
+
+		NavmeshGridHeader negSectionGrid = grid;
+		negSectionGrid.columnSectionLen = -1.0f;
+		REQUIRE(
+			NavmeshGuard::ValidateNavmeshSnapshot(verts, tris, 3, doorTris, negSectionGrid, std::array<std::span<const std::uint16_t>, 1>{ cell0 }).defect ==
+			NavmeshDefectKind::kInvalidGridSectionLength);
+
+		NavmeshGridHeader nanSectionGrid = grid;
+		nanSectionGrid.rowSectionLen = std::numeric_limits<float>::quiet_NaN();
+		REQUIRE(
+			NavmeshGuard::ValidateNavmeshSnapshot(verts, tris, 3, doorTris, nanSectionGrid, std::array<std::span<const std::uint16_t>, 1>{ cell0 }).defect ==
+			NavmeshDefectKind::kInvalidGridSectionLength);
+
+		// 5. SanitizeNavmeshPortalEdges must allow throwing callbacks to propagate to caller try/catch
+		std::array<NavmeshTriangleData, 1> throwTri{
+			NavmeshTriangleData{ { 0, 1, 2 }, { 1, 0xFFFF, 0xFFFF }, 0b001u }
+		};
+		bool caughtCallbackThrow = false;
+		try {
+			(void)NavmeshGuard::SanitizeNavmeshPortalEdges(
+				throwTri.size(),
+				[&](std::size_t i) noexcept { return throwTri[i]; },
+				extra.size(),
+				[&](std::size_t i) noexcept { return extra[i]; },
+				[](std::uint32_t, std::uint16_t) noexcept -> std::string_view { return "broken"; },
+				[](std::size_t, std::uint8_t) noexcept {},
+				[](const RepairedPortalEdge&, std::string_view) { throw 42; });
+		} catch (int v) {
+			caughtCallbackThrow = (v == 42);
+		}
+		REQUIRE(caughtCallbackThrow);
+
+		// 6. Combined HUD summary formatting
+		REQUIRE(
+			NavmeshGuard::FormatStartupScanHudSummary(0, 1) ==
+			"NavmeshInfoCrashFix: Startup scan repaired 1 broken NavMesh portal link - see SKSE log");
+		REQUIRE(
+			NavmeshGuard::FormatStartupScanHudSummary(2, 3) ==
+			"NavmeshInfoCrashFix: Startup scan safeguarded 2 broken NavMeshes and 3 portal links - see SKSE log");
+		return true;
+	}
 }
 
 int main()
@@ -606,11 +1150,18 @@ int main()
 	    !TestMatchBfsSite() ||
 	    !TestWrapperVerification() ||
 	    !TestCompactValidEntries() ||
+	    !TestAtomicQuarantineBloomFilter() ||
+	    !TestLockFreeQuarantineLookup() ||
 	    !TestReportedNavmeshTracker() ||
 	    !TestFormattingHelpers() ||
-	    !TestThreadLocalReportCache()) {
+	    !TestThreadLocalReportCache() ||
+	    !TestStartupScanIniParser() ||
+	    !TestValidateNavmeshStructure() ||
+	    !TestLeafFunctionEntryInspection() ||
+	    !TestExtendedHudFormatting() ||
+	    !TestFastHeaderCoverClosedDoorsAndPortalSanitization()) {
 		return EXIT_FAILURE;
 	}
-	std::cout << "NavmeshGuardTests PASS (8/8 test groups passed)" << std::endl;
+	std::cout << "NavmeshGuardTests PASS (15/15 test groups passed)" << std::endl;
 	return EXIT_SUCCESS;
 }

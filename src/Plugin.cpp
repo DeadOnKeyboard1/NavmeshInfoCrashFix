@@ -2,7 +2,7 @@
 
 SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
-	SKSE::Init(a_skse, { .trampoline = true, .trampolineSize = 256 });
+	SKSE::Init(a_skse, { .trampoline = true, .trampolineSize = 1024 });
 
 	const auto pluginVer = SKSE::GetPluginVersion();
 	const auto gameVer = REL::Module::get().version();

@@ -4,16 +4,22 @@
 
 #include <REX/W32/KERNEL32.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -21,6 +27,12 @@ namespace NavmeshInfoCrashFix::Hooks
 {
 	namespace
 	{
+		// Exclude execute-only PAGE_EXECUTE (0x10) before reading instruction bytes:
+		// PAGE_EXECUTE_READ (0x20) | PAGE_EXECUTE_READWRITE (0x40) | PAGE_EXECUTE_WRITECOPY (0x80)
+		constexpr std::uint32_t kReadableExecMask = 0x000000E0u;
+		// PAGE_READONLY (0x02) | PAGE_READWRITE (0x04) | PAGE_WRITECOPY (0x08) | kReadableExecMask
+		constexpr std::uint32_t kReadableMask = 0x000000EEu;
+
 		struct ObstacleNavMeshRef
 		{
 			RE::NavMesh* ptr{ nullptr };
@@ -65,6 +77,19 @@ namespace NavmeshInfoCrashFix::Hooks
 		static_assert(offsetof(RE::BSNavmeshInfo, adjacentMeshCount) == 0x22);
 		static_assert(sizeof(RE::BSNavmesh) == 0x118);
 		static_assert(offsetof(RE::BSNavmesh, unk110) == 0x110);
+		static_assert(sizeof(RE::BSNavmeshVertex) == 0x0C);
+		static_assert(sizeof(RE::BSNavmeshTriangle) == 0x10);
+		static_assert(sizeof(RE::BSNavmeshTriangleEdgePortal) == 0x08);
+		static_assert(sizeof(RE::BSNavmeshEdgeExtraInfo) == 0x0C);
+		static_assert(sizeof(RE::BSNavmeshTriangleDoorPortal) == 0x10);
+		static_assert(sizeof(RE::BSNavmeshClosedDoorInfo) == 0x10);
+		static_assert(offsetof(RE::BSNavmesh, vertices) == 0x10);
+		static_assert(offsetof(RE::BSNavmesh, triangles) == 0x28);
+		static_assert(offsetof(RE::BSNavmesh, extraEdgeInfo) == 0x40);
+		static_assert(offsetof(RE::BSNavmesh, doorPortals) == 0x58);
+		static_assert(offsetof(RE::BSNavmesh, closedDoors) == 0x70);
+		static_assert(offsetof(RE::BSNavmesh, coverTriangles) == 0x88);
+		static_assert(offsetof(RE::BSNavmesh, meshGrid) == 0xA0);
 		static_assert(sizeof(RE::NavMesh) == 0x140);
 		static_assert(sizeof(RE::TESForm) == 0x20);
 		static_assert(sizeof(RE::TESChildCell) == 0x08);
@@ -73,6 +98,17 @@ namespace NavmeshInfoCrashFix::Hooks
 		static_assert(alignof(ObstacleNavMeshRef) == alignof(void*));
 		static_assert(sizeof(RE::BSScrapArray<ObstacleNavMeshRef>) == 0x20);
 		static_assert(sizeof(RE::BSTArray<RE::BSTSmartPointer<RE::BSNavmesh>>) == 0x18);
+		static_assert(sizeof(RE::BSScrapArray<RE::BSNavmeshInfo*>) == 0x20);
+		static_assert(sizeof(RE::BSTArray<RE::BSNavmeshInfo*>) == 0x18);
+		static_assert(sizeof(RE::BSPathingLocation) == 0x30);
+		static_assert(offsetof(RE::BSPathingLocation, location) == 0x00);
+		static_assert(offsetof(RE::BSPathingLocation, navMeshInfo) == 0x10);
+		static_assert(offsetof(RE::BSPathingLocation, navMeshInfoArray) == 0x18);
+		static_assert(offsetof(RE::BSPathingLocation, pathingCell) == 0x20);
+		static_assert(offsetof(RE::BSPathingLocation, triangle) == 0x28);
+		static_assert(offsetof(RE::BSPathingLocation, flags) == 0x2A);
+		static_assert(offsetof(RE::BSPathingLocation, clientData) == 0x2B);
+		static_assert(offsetof(RE::BSNavmeshInfo, pathingCell) == 0x38);
 		static_assert(offsetof(RE::TESForm, formID) == 0x14);
 		static_assert(offsetof(RE::TESFile, fileName) == 0x58);
 		static_assert(offsetof(RE::EXTERIOR_DATA, cellX) == 0x00);
@@ -89,33 +125,66 @@ namespace NavmeshInfoCrashFix::Hooks
 		using CollectScrapFn = bool(const RE::NiPoint3*, float, RE::BSScrapArray<RE::BSTSmartPointer<RE::BSNavmesh>>*, bool);
 		using CollectArrayFn = bool(const RE::NiPoint3*, float, RE::BSTArray<RE::BSTSmartPointer<RE::BSNavmesh>>*, bool);
 		using CollectObstacleFn = bool(const void*, RE::BSScrapArray<ObstacleNavMeshRef>*);
+		using CollectInfoFn = bool(const void*, void*);
+		using LoadNvnmFn = void(RE::BSNavmesh*, void*);
+		using PathingLocationCtorAFn = RE::BSPathingLocation*(RE::BSPathingLocation*, const RE::NiPoint3*, RE::BSNavmeshInfo*);
+		using PathingLocationCtorBFn = RE::BSPathingLocation*(RE::BSPathingLocation*, const RE::NiPoint3*, RE::BSNavmeshInfo*, std::uint16_t);
+		using ObstacleTaskLookupFn = void*(void*, RE::BSNavmeshInfo*);
+		using ObstacleTaskQueueFn = void(void*, void*, std::uint32_t);
 
-		std::atomic<GetNavmeshInfoFn*>                 g_getNavmeshInfo{ nullptr };
-		std::atomic<GetNavmeshInfoFn*>                 g_scrapBfsOrig{ nullptr };
-		std::atomic<GetNavmeshInfoFn*>                 g_arrayBfsOrig{ nullptr };
-		std::atomic<CollectScrapFn*>                   g_collectScrapOrig{ nullptr };
-		std::atomic<CollectArrayFn*>                   g_collectArrayOrig{ nullptr };
-		std::array<std::atomic<CollectObstacleFn*>, 4> g_collectObstacleOrigs{};
+		std::atomic<GetNavmeshInfoFn*>                    g_getNavmeshInfo{ nullptr };
+		std::atomic<GetNavmeshInfoFn*>                    g_scrapBfsOrig{ nullptr };
+		std::atomic<GetNavmeshInfoFn*>                    g_arrayBfsOrig{ nullptr };
+		std::atomic<CollectScrapFn*>                      g_collectScrapOrig{ nullptr };
+		std::atomic<CollectArrayFn*>                      g_collectArrayOrig{ nullptr };
+		std::array<std::atomic<CollectObstacleFn*>, 4>    g_collectObstacleOrigs{};
+		std::array<std::atomic<CollectInfoFn*>, 2>        g_collectScrapInfoOrigs{};
+		std::array<std::atomic<CollectInfoFn*>, 2>        g_collectArrayInfoOrigs{};
+		std::atomic<LoadNvnmFn*>                          g_loadNvnmOrig{ nullptr };
+		std::atomic<PathingLocationCtorAFn*>              g_pathingCtorAOrig{ nullptr };
+		std::atomic<PathingLocationCtorBFn*>              g_pathingCtorBOrig{ nullptr };
+		std::array<std::atomic<ObstacleTaskLookupFn*>, 9> g_obstacleTaskLookupOrigs{};
+		std::array<std::atomic<ObstacleTaskQueueFn*>, 9>  g_obstacleTaskQueueOrigs{};
 
 		// Isolate read-mostly hot flags onto dedicated cache lines to eliminate false sharing across worker threads.
-		alignas(64) std::atomic<std::uint64_t> g_sessionGeneration{ 1 };
-		alignas(64) std::atomic<bool>          g_hasPendingHud{ false };
-		alignas(64) std::atomic<bool>          g_uiSinkRegistered{ false };
-		alignas(64) std::atomic<bool>          g_reportingSaturated{ false };
-		std::atomic<bool>                      g_hooksInstalled{ false };
+		alignas(64) std::atomic<std::uint64_t>             g_sessionGeneration{ 1 };
+		alignas(64) std::atomic<bool>                      g_hasPendingHud{ false };
+		alignas(64) std::atomic<bool>                      g_hasPendingStartupHud{ false };
+		alignas(64) std::atomic<bool>                      g_uiSinkRegistered{ false };
+		alignas(64) std::atomic<bool>                      g_reportingSaturated{ false };
+		alignas(64) NavmeshGuard::LockFreeQuarantineLookup g_quarantineLookup{};
+		alignas(64) std::atomic<bool>                      g_dataLoaded{ false };
+		std::atomic<bool>                                  g_isSE{ false };
+		std::atomic<bool>                                  g_hooksInstalled{ false };
+		std::atomic<bool>                                  g_startupScanEnabled{ true };
+		std::atomic<bool>                                  g_startupScanNotifyHud{ true };
+		std::atomic<bool>                                  g_repairBrokenPortals{ true };
 
 		static_assert(std::is_trivially_destructible_v<NavmeshGuard::ThreadLocalReportCache>);
 		static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 		static_assert(std::atomic<bool>::is_always_lock_free);
 		static_assert(std::atomic<void*>::is_always_lock_free);
 
+		struct PendingLoadFinding
+		{
+			std::uint32_t formId{ 0 };
+			std::string   reason;
+		};
+
 		struct SharedState
 		{
-			std::mutex                           reportMutex;
-			NavmeshGuard::ReportedNavmeshTracker reportedTracker;
+			std::mutex                                     reportMutex;
+			NavmeshGuard::ReportedNavmeshTracker           reportedTracker;
+			std::unordered_set<std::uint32_t>              quarantinedIds;
+			std::unordered_map<std::uint32_t, std::string> quarantineReasons;
+			std::vector<PendingLoadFinding>                pendingLoadFindings;
+			std::vector<std::uint32_t>                     startupLoadedNavmeshIds;
 
 			std::mutex               hudMutex;
 			std::vector<std::string> pendingHudMessages;
+			// Startup-scan and early LoadNVNM HUD messages survive MainMenu / initial save-load
+			// transitions and are consumed once the player actually enters gameplay (HUDMenu active).
+			std::vector<std::string> pendingStartupHudMessages;
 		};
 
 		// Intentionally leaked on exit so BSWin32TaskletManager worker threads never touch
@@ -124,6 +193,264 @@ namespace NavmeshInfoCrashFix::Hooks
 		{
 			static auto* instance = new SharedState{};
 			return *instance;
+		}
+
+		void LoadIniConfiguration() noexcept
+		{
+			try {
+				std::wstring modulePath(1024, L'\0');
+				const auto   len = REX::W32::GetModuleFileNameW(
+					REX::W32::GetCurrentModule(),
+					modulePath.data(),
+					static_cast<std::uint32_t>(modulePath.size()));
+				if (len == 0 || len >= modulePath.size()) {
+					SKSE::log::info("NavmeshInfoCrashFix: using default INI settings (bEnabled=true, bNotifyHud=true).");
+					return;
+				}
+				modulePath.resize(len);
+				std::filesystem::path iniPath(modulePath);
+				iniPath.replace_extension(L".ini");
+
+				std::ifstream file(iniPath, std::ios::binary);
+				if (!file.is_open()) {
+					SKSE::log::info("NavmeshInfoCrashFix: NavmeshInfoCrashFix.ini not found; using default StartupScan settings (bEnabled=true, bNotifyHud=true).");
+					return;
+				}
+
+				const std::string content(
+					(std::istreambuf_iterator<char>(file)),
+					std::istreambuf_iterator<char>());
+				const auto settings = NavmeshGuard::ParseStartupScanIni(content);
+				g_startupScanEnabled.store(settings.enabled, std::memory_order_release);
+				g_startupScanNotifyHud.store(settings.notifyHud, std::memory_order_release);
+				g_repairBrokenPortals.store(settings.repairBrokenPortals, std::memory_order_release);
+				SKSE::log::info(
+					"NavmeshInfoCrashFix: loaded INI configuration ([StartupScan] bEnabled={}, bRepairBrokenPortals={}, bNotifyHud={}).",
+					settings.enabled ? "true" : "false",
+					settings.repairBrokenPortals ? "true" : "false",
+					settings.notifyHud ? "true" : "false");
+			} catch (...) {
+				SKSE::log::warn("NavmeshInfoCrashFix: failed to read NavmeshInfoCrashFix.ini; using default StartupScan settings.");
+			}
+		}
+
+		[[nodiscard]] bool IsNavmeshQuarantined(std::uint32_t a_formId) noexcept
+		{
+			// Completely lock-free for both valid and quarantined IDs (up to 64 distinct broken forms).
+			if (const auto fast = g_quarantineLookup.TryContains(a_formId)) [[likely]] {
+				return *fast;
+			}
+			try {
+				auto&            state = State();
+				std::scoped_lock lock{ state.reportMutex };
+				return state.quarantinedIds.contains(a_formId);
+			} catch (...) {
+				return false;
+			}
+		}
+
+		void SetNavmeshQuarantined(std::uint32_t a_formId, std::string_view a_reason) noexcept
+		{
+			if (a_formId == 0) {
+				return;
+			}
+			try {
+				auto&            state = State();
+				std::scoped_lock lock{ state.reportMutex };
+				const bool       inserted = state.quarantinedIds.insert(a_formId).second;
+				state.quarantineReasons[a_formId] = std::string(a_reason);
+				if (inserted) {
+					g_quarantineLookup.SyncFrom(state.quarantinedIds);
+				}
+			} catch (...) {
+			}
+		}
+
+		void ClearNavmeshQuarantine(std::uint32_t a_formId) noexcept
+		{
+			if (a_formId == 0 || !g_quarantineLookup.HasEntries()) [[likely]] {
+				return;
+			}
+			try {
+				auto&            state = State();
+				std::scoped_lock lock{ state.reportMutex };
+				if (state.quarantinedIds.erase(a_formId) == 0) {
+					return;
+				}
+				state.quarantineReasons.erase(a_formId);
+				std::erase_if(state.pendingLoadFindings, [a_formId](const PendingLoadFinding& a_item) {
+					return a_item.formId == a_formId;
+				});
+				if (state.quarantinedIds.empty()) {
+					g_quarantineLookup.Clear();
+				} else {
+					g_quarantineLookup.SyncFrom(state.quarantinedIds);
+				}
+			} catch (...) {
+			}
+		}
+
+		void RecordPendingLoadFinding(std::uint32_t a_formId, std::string_view a_reason) noexcept
+		{
+			if (a_formId == 0) {
+				return;
+			}
+			try {
+				auto&            state = State();
+				std::scoped_lock lock{ state.reportMutex };
+				for (auto& existing : state.pendingLoadFindings) {
+					if (existing.formId == a_formId) {
+						existing.reason.assign(a_reason);
+						return;
+					}
+				}
+				state.pendingLoadFindings.push_back({ a_formId, std::string(a_reason) });
+			} catch (...) {
+			}
+		}
+
+		void RecordStartupLoadedNavmeshId(std::uint32_t a_formId) noexcept
+		{
+			if (a_formId == 0) {
+				return;
+			}
+			try {
+				auto&            state = State();
+				std::scoped_lock lock{ state.reportMutex };
+				if (state.startupLoadedNavmeshIds.empty()) {
+					state.startupLoadedNavmeshIds.reserve(8192);
+				}
+				state.startupLoadedNavmeshIds.push_back(a_formId);
+			} catch (...) {
+			}
+		}
+
+		[[nodiscard]] NavmeshGuard::NavmeshValidationResult ValidateBSNavmesh(const RE::BSNavmesh* a_navmesh) noexcept
+		{
+			if (!a_navmesh) {
+				return {};
+			}
+			const auto& verts = a_navmesh->vertices;
+			const auto& tris = a_navmesh->triangles;
+			const auto& edgeInfo = a_navmesh->extraEdgeInfo;
+			const auto& doors = a_navmesh->doorPortals;
+			const auto& grid = a_navmesh->meshGrid;
+
+			const auto& closedDoors = a_navmesh->closedDoors;
+			const auto& coverTris = a_navmesh->coverTriangles;
+
+			// Guard against corrupt BSTArray/SimpleArray headers with non-zero size but null data buffer.
+			const std::size_t vertCount = verts.data() ? verts.size() : 0;
+			const std::size_t triCount = tris.data() ? tris.size() : 0;
+			const std::size_t edgeCount = edgeInfo.data() ? edgeInfo.size() : 0;
+			const std::size_t doorCount = doors.size();
+			const bool        doorsHasData = (doors.data() != nullptr);
+			const std::size_t closedDoorCount = closedDoors.size();
+			const bool        closedDoorsHasData = (closedDoors.data() != nullptr);
+			const std::size_t coverTriCount = coverTris.size();
+			const bool        coverTrisHasData = (coverTris.data() != nullptr);
+
+			const NavmeshGuard::NavmeshGridHeader gridHeader{
+				grid.gridSize,
+				NavmeshGuard::NavmeshPoint3{ grid.gridBoundsMin.x, grid.gridBoundsMin.y, grid.gridBoundsMin.z },
+				NavmeshGuard::NavmeshPoint3{ grid.gridBoundsMax.x, grid.gridBoundsMax.y, grid.gridBoundsMax.z },
+				grid.gridData.data() ? grid.gridData.size() : 0,
+				grid.columnSectionLen,
+				grid.rowSectionLen
+			};
+
+			return NavmeshGuard::ValidateNavmeshStructureFull(
+				vertCount,
+				[&verts](std::size_t a_i) noexcept {
+					const auto& p = verts[static_cast<std::uint32_t>(a_i)].location;
+					return NavmeshGuard::NavmeshPoint3{ p.x, p.y, p.z };
+				},
+				triCount,
+				[&tris](std::size_t a_i) noexcept {
+					const auto& t = tris[static_cast<std::uint32_t>(a_i)];
+					return NavmeshGuard::NavmeshTriangleData{
+						{ t.vertices[0], t.vertices[1], t.vertices[2] },
+						{ t.triangles[0], t.triangles[1], t.triangles[2] },
+						t.triangleFlags.underlying()
+					};
+				},
+				edgeCount,
+				doorCount,
+				[&doors, doorsHasData](std::size_t a_i) noexcept {
+					return doorsHasData ? doors[static_cast<std::uint32_t>(a_i)].owningTriangleIndex : NavmeshGuard::kNoNeighborTriangle;
+				},
+				closedDoorCount,
+				[&closedDoors, closedDoorsHasData](std::size_t a_i) noexcept {
+					return closedDoorsHasData ? closedDoors[static_cast<std::uint32_t>(a_i)].triangleIndex : NavmeshGuard::kNoNeighborTriangle;
+				},
+				coverTriCount,
+				[&coverTris, coverTrisHasData](std::size_t a_i) noexcept {
+					return coverTrisHasData ? coverTris[static_cast<std::uint32_t>(a_i)] : NavmeshGuard::kNoNeighborTriangle;
+				},
+				gridHeader,
+				[&grid](std::size_t a_cellIndex, auto&& a_visit) noexcept {
+					if (!grid.gridData.data() || a_cellIndex >= grid.gridData.size()) {
+						return;
+					}
+					const auto& cell = grid.gridData[a_cellIndex];
+					if (cell.size() > 0 && !cell.data()) {
+						a_visit(NavmeshGuard::kNoNeighborTriangle);
+						return;
+					}
+					for (const std::uint16_t triIdx : cell) {
+						a_visit(triIdx);
+					}
+				});
+		}
+
+		[[nodiscard]] inline NavmeshGuard::NavmeshHeaderDefect CheckNavmeshHeaderFast(const RE::BSNavmesh* a_navmesh) noexcept
+		{
+			return NavmeshGuard::ValidateNavmeshHeaderFast(
+				a_navmesh->vertices.size(),
+				a_navmesh->vertices.data() != nullptr,
+				a_navmesh->triangles.size(),
+				a_navmesh->triangles.data() != nullptr,
+				a_navmesh->meshGrid.gridSize,
+				a_navmesh->meshGrid.gridData.data() != nullptr);
+		}
+
+		// Single-threaded neutralization at LoadNVNM or kDataLoaded startup scan:
+		// 1. Disables meshGrid (gridSize = 0, inverted FLT_MAX bounds) so GetGridAABB /
+		//    FindTriangleAtPointAccepted return false cleanly while keeping gridData's heap intact.
+		// 2. Strips all triangle edge-link flags (kEdge0_Link..kEdge2_Link) and resets neighbor/OOB
+		//    vertex indices so NavMesh::Load's immediate post-LoadNVNM BSNavmeshInfo builder
+		//    (AE 30327+0x1E3 -> 30362 -> 91275) never dereferences OOB extraEdgeInfo entries.
+		void NeutralizeCorruptNavmesh(RE::BSNavmesh* a_navmesh) noexcept
+		{
+			if (!a_navmesh) {
+				return;
+			}
+			constexpr float kFltMax = (std::numeric_limits<float>::max)();
+			a_navmesh->meshGrid.gridSize = 0;
+			a_navmesh->meshGrid.gridBoundsMin = RE::NiPoint3{ kFltMax, kFltMax, kFltMax };
+			a_navmesh->meshGrid.gridBoundsMax = RE::NiPoint3{ -kFltMax, -kFltMax, -kFltMax };
+
+			auto& tris = a_navmesh->triangles;
+			if (tris.data() && !tris.empty() && tris.size() <= NavmeshGuard::kNoNeighborTriangle) {
+				const std::size_t vertCount = a_navmesh->vertices.data() ? a_navmesh->vertices.size() : 0;
+				for (auto& tri : tris) {
+					static_assert(sizeof(tri.triangleFlags) == sizeof(std::uint16_t));
+					static_assert(std::is_trivially_copyable_v<decltype(tri.triangleFlags)>);
+					const std::uint16_t clearedFlags = static_cast<std::uint16_t>(
+						tri.triangleFlags.underlying() & ~std::uint16_t{ 0x0007u });
+					std::memcpy(std::addressof(tri.triangleFlags), &clearedFlags, sizeof(clearedFlags));
+					tri.triangles[0] = NavmeshGuard::kNoNeighborTriangle;
+					tri.triangles[1] = NavmeshGuard::kNoNeighborTriangle;
+					tri.triangles[2] = NavmeshGuard::kNoNeighborTriangle;
+					if (vertCount > 0) {
+						for (std::size_t k = 0; k < 3; ++k) {
+							if (tri.vertices[k] >= vertCount) {
+								tri.vertices[k] = 0;
+							}
+						}
+					}
+				}
+			}
 		}
 
 		[[nodiscard]] inline RE::BSNavmeshInfo* EmptyNavmeshInfo() noexcept
@@ -169,6 +496,8 @@ namespace NavmeshInfoCrashFix::Hooks
 				g_sessionGeneration.fetch_add(1, std::memory_order_acq_rel);
 				state.reportedTracker.PurgeUnresolvedLogs();
 				state.reportedTracker.ResetHudAlerts();
+				// Intentionally preserve state.pendingStartupHudMessages so one-time kDataLoaded
+				// startup scan summaries survive MainMenu and the initial save/new-game load.
 				state.pendingHudMessages.clear();
 				g_reportingSaturated.store(false, std::memory_order_release);
 				g_hasPendingHud.store(false, std::memory_order_release);
@@ -178,7 +507,9 @@ namespace NavmeshInfoCrashFix::Hooks
 
 		void FlushPendingHudNotifications(std::uint64_t a_expectedGeneration)
 		{
-			if (a_expectedGeneration != g_sessionGeneration.load(std::memory_order_acquire)) {
+			const bool hasStartup = g_hasPendingStartupHud.load(std::memory_order_acquire);
+			const bool hasSession = g_hasPendingHud.load(std::memory_order_acquire);
+			if (!hasStartup && !hasSession) {
 				return;
 			}
 
@@ -191,16 +522,28 @@ namespace NavmeshInfoCrashFix::Hooks
 			std::vector<std::string> toShow;
 			{
 				std::scoped_lock lock{ state.hudMutex };
-				if (a_expectedGeneration != g_sessionGeneration.load(std::memory_order_acquire) ||
-				    state.pendingHudMessages.empty()) {
-					g_hasPendingHud.store(!state.pendingHudMessages.empty(), std::memory_order_release);
-					return;
+				if (!state.pendingStartupHudMessages.empty()) {
+					toShow.swap(state.pendingStartupHudMessages);
+					g_hasPendingStartupHud.store(false, std::memory_order_release);
 				}
-				toShow.swap(state.pendingHudMessages);
-				g_hasPendingHud.store(false, std::memory_order_release);
+				if (a_expectedGeneration == g_sessionGeneration.load(std::memory_order_acquire) &&
+				    !state.pendingHudMessages.empty()) {
+					if (toShow.empty()) {
+						toShow.swap(state.pendingHudMessages);
+					} else {
+						toShow.reserve(toShow.size() + state.pendingHudMessages.size());
+						for (auto& msg : state.pendingHudMessages) {
+							toShow.push_back(std::move(msg));
+						}
+						state.pendingHudMessages.clear();
+					}
+					g_hasPendingHud.store(false, std::memory_order_release);
+				}
 			}
 
-			DispatchHudMessagesToEngine(toShow);
+			if (!toShow.empty()) {
+				DispatchHudMessagesToEngine(toShow);
+			}
 		}
 
 		void EnqueueOrShowHudNotification(std::string a_message, std::uint64_t a_generation)
@@ -226,6 +569,25 @@ namespace NavmeshInfoCrashFix::Hooks
 			FlushPendingHudNotifications(a_generation);
 		}
 
+		void EnqueueStartupHudNotification(std::string a_message)
+		{
+			if (a_message.empty()) {
+				return;
+			}
+
+			auto& state = State();
+			{
+				std::scoped_lock lock{ state.hudMutex };
+				if (state.pendingStartupHudMessages.size() >= NavmeshGuard::ReportedNavmeshTracker::kMaxHudNotifications) {
+					return;
+				}
+				state.pendingStartupHudMessages.push_back(std::move(a_message));
+				g_hasPendingStartupHud.store(true, std::memory_order_release);
+			}
+
+			FlushPendingHudNotifications(g_sessionGeneration.load(std::memory_order_acquire));
+		}
+
 		class MenuOpenCloseSink final : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
 		{
 		public:
@@ -240,167 +602,206 @@ namespace NavmeshInfoCrashFix::Hooks
 				const RE::MenuOpenCloseEvent* a_event,
 				RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
 			{
-				if (!a_event) {
-					return RE::BSEventNotifyControl::kContinue;
-				}
-
-				if (a_event->opening && a_event->menuName == RE::MainMenu::MENU_NAME) {
-					ResetReportingForLoadTransition();
-				} else if (
-					g_hasPendingHud.load(std::memory_order_acquire) &&
-					(!a_event->opening || a_event->menuName == RE::HUDMenu::MENU_NAME)) {
-					// Defer one frame so UIManager finishes updating menuStack/pause counters before flushing.
-					const std::uint64_t gen = g_sessionGeneration.load(std::memory_order_acquire);
-					if (const auto* tasks = SKSE::GetTaskInterface()) {
-						tasks->AddTask([gen]() {
-							FlushPendingHudNotifications(gen);
-						});
-					} else {
-						FlushPendingHudNotifications(gen);
+				try {
+					if (!a_event) {
+						return RE::BSEventNotifyControl::kContinue;
 					}
+
+					if (a_event->opening && a_event->menuName == RE::MainMenu::MENU_NAME) {
+						ResetReportingForLoadTransition();
+					} else if (
+						(g_hasPendingHud.load(std::memory_order_acquire) ||
+						 g_hasPendingStartupHud.load(std::memory_order_acquire)) &&
+						(!a_event->opening || a_event->menuName == RE::HUDMenu::MENU_NAME)) {
+						// Defer one frame so UIManager finishes updating menuStack/pause counters before flushing.
+						const std::uint64_t gen = g_sessionGeneration.load(std::memory_order_acquire);
+						if (const auto* tasks = SKSE::GetTaskInterface()) {
+							tasks->AddTask([gen]() {
+								try {
+									FlushPendingHudNotifications(gen);
+								} catch (...) {
+								}
+							});
+						} else {
+							FlushPendingHudNotifications(gen);
+						}
+					}
+				} catch (...) {
 				}
 
 				return RE::BSEventNotifyControl::kContinue;
 			}
 		};
 
+		[[nodiscard]] std::string ResolveAndLogBrokenNavmeshDetails(
+			std::uint32_t    a_formId,
+			std::string_view a_reason)
+		{
+			std::string winningPlugin;
+			if (a_formId == 0) {
+				return winningPlugin;
+			}
+
+			const std::string safeReason = NavmeshGuard::SanitizeLogField(a_reason.empty() ? "null BSNavmeshInfo" : a_reason);
+			if (const auto* form = RE::TESForm::LookupByID(a_formId)) {
+				if (const auto* lastFile = form->GetFile(-1)) {
+					winningPlugin.assign(lastFile->GetFilename());
+				}
+
+				std::string   originPlugin;
+				std::uint32_t cellId = 0;
+				std::string   cellName;
+				std::string   cellEditorId;
+				bool          isExterior = false;
+				bool          hasCoords = false;
+				std::int32_t  cellX = 0;
+				std::int32_t  cellY = 0;
+				std::string   worldEditorId;
+				std::uint32_t worldFormId = 0;
+
+				if (const auto* originFile = form->GetFile(0)) {
+					originPlugin.assign(originFile->GetFilename());
+				}
+
+				if (const auto* navMesh = form->As<RE::NavMesh>()) {
+					// Base TESChildCell is non-const for GetSaveParentCell() in CommonLibSSE-NG; function only reads parentCell.
+					if (const auto* cell = static_cast<RE::TESChildCell*>(const_cast<RE::NavMesh*>(navMesh))->GetSaveParentCell()) {
+						cellId = cell->GetFormID();
+						if (const char* namePtr = cell->GetName(); namePtr && namePtr[0] != '\0') {
+							cellName = NavmeshGuard::SanitizeLogField(namePtr);
+						}
+						if (const char* edidPtr = cell->GetFormEditorID(); edidPtr && edidPtr[0] != '\0') {
+							cellEditorId = NavmeshGuard::SanitizeLogField(edidPtr);
+						}
+						isExterior = cell->IsExteriorCell();
+						if (isExterior) {
+							if (const auto* coords = const_cast<RE::TESObjectCELL*>(cell)->GetCoordinates()) {
+								hasCoords = true;
+								cellX = coords->cellX;
+								cellY = coords->cellY;
+							}
+							if (const auto* world = cell->GetRuntimeData().worldSpace) {
+								worldFormId = world->GetFormID();
+								if (const char* worldEdid = world->GetFormEditorID(); worldEdid && worldEdid[0] != '\0') {
+									worldEditorId = worldEdid;
+								}
+							}
+						}
+					}
+				}
+
+				const std::string safeWinning = NavmeshGuard::SanitizeLogField(winningPlugin);
+				const std::string safeOrigin = NavmeshGuard::SanitizeLogField(originPlugin);
+				const std::string pluginInfo = (safeWinning == safeOrigin) ?
+				                                   std::format("plugin=\"{}\"", safeWinning.empty() ? "<unknown>" : safeWinning) :
+				                                   std::format(
+													   "winningOverride=\"{}\", originPlugin=\"{}\"",
+													   safeWinning.empty() ? "<unknown>" : safeWinning,
+													   safeOrigin.empty() ? "<unknown>" : safeOrigin);
+
+				const std::uint32_t localFormId = form->GetLocalFormID();
+				const std::string   localIdInfo = (localFormId != a_formId) ?
+				                                      std::format(", localFormID=0x{:X}", localFormId) :
+				                                      std::string{};
+
+				if (cellId != 0) {
+					const std::string exteriorInfo = NavmeshGuard::FormatExteriorLocation(
+						isExterior,
+						hasCoords,
+						cellX,
+						cellY,
+						worldEditorId,
+						worldFormId);
+					SKSE::log::warn(
+						"NavmeshInfoCrashFix: broken NavMesh 0x{:08X} details ({}, cell=0x{:08X}, cellName=\"{}\", cellEditorID=\"{}\"{}{}, deleted={}, reason=\"{}\").",
+						a_formId,
+						pluginInfo,
+						cellId,
+						cellName.empty() ? "<unnamed>" : cellName,
+						cellEditorId.empty() ? "<none>" : cellEditorId,
+						exteriorInfo,
+						localIdInfo,
+						form->IsDeleted() ? "true" : "false",
+						safeReason);
+				} else {
+					SKSE::log::warn(
+						"NavmeshInfoCrashFix: broken NavMesh 0x{:08X} details ({}{}, formType={}, deleted={}, reason=\"{}\").",
+						a_formId,
+						pluginInfo,
+						localIdInfo,
+						static_cast<std::uint32_t>(form->GetFormType()),
+						form->IsDeleted() ? "true" : "false",
+						safeReason);
+				}
+			} else {
+				SKSE::log::warn(
+					"NavmeshInfoCrashFix: broken NavMesh 0x{:08X} could not be resolved in TESForm lookup table (transient or unloaded form, reason=\"{}\").",
+					a_formId,
+					safeReason);
+			}
+
+			auto&            state = State();
+			std::scoped_lock lock{ state.reportMutex };
+			state.reportedTracker.MarkLogResolved(a_formId);
+			return winningPlugin;
+		}
+
 		__declspec(noinline) void ResolveAndNotifyOnMainThread(
 			std::uint32_t a_formId,
 			bool          a_resolveLog,
 			bool          a_notifyHud,
-			std::uint64_t a_generation)
+			std::uint64_t a_generation,
+			std::string   a_reason) noexcept
 		{
-			auto&      state = State();
-			const bool sameGeneration = (a_generation == g_sessionGeneration.load(std::memory_order_acquire));
-			if (!sameGeneration) {
-				if (a_resolveLog) {
-					// ResetReportingForLoadTransition() already purged unresolved slots atomically;
-					// avoid mutating new-generation state from a stale task.
-					SKSE::log::warn(
-						"NavmeshInfoCrashFix: deferred main-thread detail lookup for broken NavMesh 0x{:08X} due to load/menu transition (will retry full logging on next encounter).",
-						a_formId);
-				}
-				return;
-			}
-
-			std::string winningPlugin;
-
-			if (a_formId != 0) {
-				if (const auto* form = RE::TESForm::LookupByID(a_formId)) {
-					if (const auto* lastFile = form->GetFile(-1)) {
-						winningPlugin.assign(lastFile->GetFilename());
-					}
-
+			try {
+				const bool sameGeneration = (a_generation == g_sessionGeneration.load(std::memory_order_acquire));
+				if (!sameGeneration) {
 					if (a_resolveLog) {
-						std::string   originPlugin;
-						std::uint32_t cellId = 0;
-						std::string   cellName;
-						std::string   cellEditorId;
-						bool          isExterior = false;
-						bool          hasCoords = false;
-						std::int32_t  cellX = 0;
-						std::int32_t  cellY = 0;
-						std::string   worldEditorId;
-						std::uint32_t worldFormId = 0;
+						// ResetReportingForLoadTransition() already purged unresolved slots atomically;
+						// avoid mutating new-generation state from a stale task.
+						SKSE::log::warn(
+							"NavmeshInfoCrashFix: deferred main-thread detail lookup for broken NavMesh 0x{:08X} due to load/menu transition (will retry full logging on next encounter).",
+							a_formId);
+					}
+					return;
+				}
 
-						if (const auto* originFile = form->GetFile(0)) {
-							originPlugin.assign(originFile->GetFilename());
-						}
-
-						if (const auto* navMesh = form->As<RE::NavMesh>()) {
-							// Base TESChildCell is non-const for GetSaveParentCell() in CommonLibSSE-NG; function only reads parentCell.
-							if (const auto* cell = static_cast<RE::TESChildCell*>(const_cast<RE::NavMesh*>(navMesh))->GetSaveParentCell()) {
-								cellId = cell->GetFormID();
-								if (const char* namePtr = cell->GetName(); namePtr && namePtr[0] != '\0') {
-									cellName = NavmeshGuard::SanitizeLogField(namePtr);
-								}
-								if (const char* edidPtr = cell->GetFormEditorID(); edidPtr && edidPtr[0] != '\0') {
-									cellEditorId = NavmeshGuard::SanitizeLogField(edidPtr);
-								}
-								isExterior = cell->IsExteriorCell();
-								if (isExterior) {
-									if (const auto* coords = const_cast<RE::TESObjectCELL*>(cell)->GetCoordinates()) {
-										hasCoords = true;
-										cellX = coords->cellX;
-										cellY = coords->cellY;
-									}
-									if (const auto* world = cell->GetRuntimeData().worldSpace) {
-										worldFormId = world->GetFormID();
-										if (const char* worldEdid = world->GetFormEditorID(); worldEdid && worldEdid[0] != '\0') {
-											worldEditorId = worldEdid;
-										}
-									}
-								}
-							}
-						}
-
-						const std::string safeWinning = NavmeshGuard::SanitizeLogField(winningPlugin);
-						const std::string safeOrigin = NavmeshGuard::SanitizeLogField(originPlugin);
-						const std::string pluginInfo = (safeWinning == safeOrigin) ?
-						                                   std::format("plugin=\"{}\"", safeWinning.empty() ? "<unknown>" : safeWinning) :
-						                                   std::format(
-															   "winningOverride=\"{}\", originPlugin=\"{}\"",
-															   safeWinning.empty() ? "<unknown>" : safeWinning,
-															   safeOrigin.empty() ? "<unknown>" : safeOrigin);
-
-						const std::uint32_t localFormId = form->GetLocalFormID();
-						const std::string   localIdInfo = (localFormId != a_formId) ?
-						                                      std::format(", localFormID=0x{:X}", localFormId) :
-						                                      std::string{};
-
-						if (cellId != 0) {
-							const std::string exteriorInfo = NavmeshGuard::FormatExteriorLocation(
-								isExterior,
-								hasCoords,
-								cellX,
-								cellY,
-								worldEditorId,
-								worldFormId);
-							SKSE::log::warn(
-								"NavmeshInfoCrashFix: broken NavMesh 0x{:08X} details ({}, cell=0x{:08X}, cellName=\"{}\", cellEditorID=\"{}\"{}{}, deleted={}).",
-								a_formId,
-								pluginInfo,
-								cellId,
-								cellName.empty() ? "<unnamed>" : cellName,
-								cellEditorId.empty() ? "<none>" : cellEditorId,
-								exteriorInfo,
-								localIdInfo,
-								form->IsDeleted() ? "true" : "false");
-						} else {
-							SKSE::log::warn(
-								"NavmeshInfoCrashFix: broken NavMesh 0x{:08X} details ({}{}, formType={}, deleted={}).",
-								a_formId,
-								pluginInfo,
-								localIdInfo,
-								static_cast<std::uint32_t>(form->GetFormType()),
-								form->IsDeleted() ? "true" : "false");
+				std::string winningPlugin;
+				if (a_formId != 0) {
+					if (a_resolveLog) {
+						winningPlugin = ResolveAndLogBrokenNavmeshDetails(a_formId, a_reason);
+					} else if (const auto* form = RE::TESForm::LookupByID(a_formId)) {
+						if (const auto* lastFile = form->GetFile(-1)) {
+							winningPlugin.assign(lastFile->GetFilename());
 						}
 					}
-				} else if (a_resolveLog) {
-					SKSE::log::warn(
-						"NavmeshInfoCrashFix: broken NavMesh 0x{:08X} could not be resolved in TESForm lookup table (transient or unloaded form).",
-						a_formId);
 				}
 
-				if (a_resolveLog) {
-					std::scoped_lock lock{ state.reportMutex };
-					state.reportedTracker.MarkLogResolved(a_formId);
+				if (a_notifyHud) {
+					EnqueueOrShowHudNotification(
+						NavmeshGuard::FormatHudNotificationWithReason(a_formId, winningPlugin, a_reason),
+						a_generation);
 				}
-			}
-
-			if (a_notifyHud) {
-				EnqueueOrShowHudNotification(NavmeshGuard::FormatHudNotification(a_formId, winningPlugin), a_generation);
+			} catch (...) {
 			}
 		}
 
-		__declspec(noinline) void ReportBrokenNavmesh(RE::BSNavmesh* a_navmesh, std::string_view a_source) noexcept
+		// When a_reason is empty, resolves the quarantine reason inside reportMutex after
+		// tlsCache misses so hot callers never double-lock or allocate outside try/catch.
+		__declspec(noinline) void ReportBrokenNavmesh(
+			RE::BSNavmesh*   a_navmesh,
+			std::string_view a_source,
+			std::string_view a_reason = "null BSNavmeshInfo",
+			std::uint32_t    a_formIdOverride = 0) noexcept
 		{
 			try {
 				if (g_reportingSaturated.load(std::memory_order_relaxed)) [[unlikely]] {
 					return;
 				}
 
-				const std::uint32_t formId = a_navmesh ? a_navmesh->QNavmeshID() : 0;
+				const std::uint32_t formId = (a_formIdOverride != 0) ?
+				                                 a_formIdOverride :
+				                                 (a_navmesh ? a_navmesh->QNavmeshID() : 0);
 				const std::uint64_t currentGen = g_sessionGeneration.load(std::memory_order_acquire);
 
 				// Per-thread lock-free generation cache eliminates cross-core mutex contention and
@@ -413,11 +814,21 @@ namespace NavmeshInfoCrashFix::Hooks
 				auto&                                     state = State();
 				NavmeshGuard::BrokenNavmeshReportDecision decision{};
 				std::uint64_t                             generationInsideLock = 0;
+				std::string                               resolvedReason;
 				{
 					std::scoped_lock lock{ state.reportMutex };
 					decision = state.reportedTracker.RecordDetection(formId);
 					generationInsideLock = g_sessionGeneration.load(std::memory_order_acquire);
 					g_reportingSaturated.store(state.reportedTracker.IsSaturated(), std::memory_order_release);
+					if (decision.shouldLog || decision.shouldNotifyHud) {
+						if (!a_reason.empty()) {
+							resolvedReason.assign(a_reason);
+						} else if (const auto it = state.quarantineReasons.find(formId); it != state.quarantineReasons.end()) {
+							resolvedReason = it->second;
+						} else {
+							resolvedReason = "quarantined NavMesh";
+						}
+					}
 				}
 				tlsCache.Record(generationInsideLock, formId);
 
@@ -425,29 +836,32 @@ namespace NavmeshInfoCrashFix::Hooks
 					return;
 				}
 
+				const std::string safeReason = NavmeshGuard::SanitizeLogField(resolvedReason.empty() ? "null BSNavmeshInfo" : resolvedReason);
 				if (decision.logLimitReachedNow) {
 					SKSE::log::warn(
 						"NavmeshInfoCrashFix: unique broken-navmesh log limit ({}) reached; crashes continue to be prevented without further FormID log expansion.",
 						NavmeshGuard::ReportedNavmeshTracker::kMaxLoggedIds);
 				} else if (decision.shouldLog) {
-					if (a_navmesh == nullptr) {
+					if (a_navmesh == nullptr && formId == 0) {
 						SKSE::log::warn(
-							"NavmeshInfoCrashFix: intercepted null BSNavmesh pointer (source={}, ptr=0x0); suppressing crash.",
-							a_source);
+							"NavmeshInfoCrashFix: intercepted null/broken navmesh reference (source={}, ptr=0x0, reason=\"{}\"); suppressing crash.",
+							a_source,
+							safeReason);
 					} else {
 						SKSE::log::warn(
-							"NavmeshInfoCrashFix: intercepted broken BSNavmesh with null BSNavmeshInfo (formID=0x{:08X}, source={}, ptr=0x{:X}); suppressing crash.",
+							"NavmeshInfoCrashFix: intercepted broken BSNavmesh (formID=0x{:08X}, source={}, ptr=0x{:X}, reason=\"{}\"); suppressing crash.",
 							formId,
 							a_source,
-							reinterpret_cast<std::uintptr_t>(a_navmesh));
+							reinterpret_cast<std::uintptr_t>(a_navmesh),
+							safeReason);
 					}
 				}
 
 				const bool resolveLog = (formId != 0 && decision.shouldLog && !decision.logLimitReachedNow);
 				if (resolveLog || decision.shouldNotifyHud) {
 					if (const auto* tasks = SKSE::GetTaskInterface()) {
-						tasks->AddTask([formId, resolveLog, notifyHud = decision.shouldNotifyHud, generationInsideLock]() {
-							ResolveAndNotifyOnMainThread(formId, resolveLog, notifyHud, generationInsideLock);
+						tasks->AddTask([formId, resolveLog, notifyHud = decision.shouldNotifyHud, generationInsideLock, reasonStr = std::move(resolvedReason)]() mutable {
+							ResolveAndNotifyOnMainThread(formId, resolveLog, notifyHud, generationInsideLock, std::move(reasonStr));
 						});
 					} else {
 						SKSE::log::warn("NavmeshInfoCrashFix: SKSE TaskInterface unavailable; cannot dispatch plugin lookup or HUD notification.");
@@ -458,10 +872,49 @@ namespace NavmeshInfoCrashFix::Hooks
 			}
 		}
 
+		inline void ReportQuarantinedNavmesh(
+			RE::BSNavmesh*   a_navmesh,
+			std::uint32_t    a_formId,
+			std::string_view a_source) noexcept
+		{
+			ReportBrokenNavmesh(a_navmesh, a_source, std::string_view{}, a_formId);
+		}
+
+		[[nodiscard]] bool IsUsableNavmesh(RE::BSNavmesh* a_navmesh, GetNavmeshInfoFn* a_getInfoFn, std::string_view a_source) noexcept
+		{
+			if (!a_navmesh) [[unlikely]] {
+				ReportBrokenNavmesh(nullptr, a_source, "null BSNavmeshInfo");
+				return false;
+			}
+			const std::uint32_t formId = a_navmesh->QNavmeshID();
+			if (IsNavmeshQuarantined(formId)) [[unlikely]] {
+				ReportQuarantinedNavmesh(a_navmesh, formId, a_source);
+				return false;
+			}
+			if (const auto headerDefect = CheckNavmeshHeaderFast(a_navmesh); headerDefect != NavmeshGuard::NavmeshHeaderDefect::kNone) [[unlikely]] {
+				ReportBrokenNavmesh(a_navmesh, a_source, NavmeshGuard::NavmeshHeaderDefectLabel(headerDefect), formId);
+				return false;
+			}
+			if (a_getInfoFn && a_getInfoFn(a_navmesh) != nullptr) [[likely]] {
+				return true;
+			}
+			ReportBrokenNavmesh(a_navmesh, a_source, "null BSNavmeshInfo", formId);
+			return false;
+		}
+
 		template <std::atomic<GetNavmeshInfoFn*>* OrigSlot>
 		RE::BSNavmeshInfo* SafeGetNavmeshInfo_Bfs(RE::BSNavmesh* a_navmesh) noexcept
 		{
 			if (a_navmesh) [[likely]] {
+				const std::uint32_t formId = a_navmesh->QNavmeshID();
+				if (IsNavmeshQuarantined(formId)) [[unlikely]] {
+					ReportQuarantinedNavmesh(a_navmesh, formId, "BFS");
+					return EmptyNavmeshInfo();
+				}
+				if (const auto headerDefect = CheckNavmeshHeaderFast(a_navmesh); headerDefect != NavmeshGuard::NavmeshHeaderDefect::kNone) [[unlikely]] {
+					ReportBrokenNavmesh(a_navmesh, "BFS", NavmeshGuard::NavmeshHeaderDefectLabel(headerDefect), formId);
+					return EmptyNavmeshInfo();
+				}
 				if (const auto orig = OrigSlot->load(std::memory_order_relaxed)) [[likely]] {
 					if (auto* info = orig(a_navmesh)) [[likely]] {
 						return info;
@@ -469,7 +922,7 @@ namespace NavmeshInfoCrashFix::Hooks
 				}
 			}
 
-			ReportBrokenNavmesh(a_navmesh, "BFS");
+			ReportBrokenNavmesh(a_navmesh, "BFS", "null BSNavmeshInfo");
 			return EmptyNavmeshInfo();
 		}
 
@@ -480,11 +933,7 @@ namespace NavmeshInfoCrashFix::Hooks
 			(void)NavmeshGuard::CompactValidEntries(
 				a_out,
 				[getInfoFn](const RE::BSTSmartPointer<RE::BSNavmesh>& a_entry) noexcept {
-					if (a_entry && getInfoFn && getInfoFn(a_entry.get()) != nullptr) [[likely]] {
-						return true;
-					}
-					ReportBrokenNavmesh(a_entry.get(), "Collection");
-					return false;
+					return IsUsableNavmesh(a_entry.get(), getInfoFn, "Collection");
 				});
 		}
 
@@ -509,11 +958,7 @@ namespace NavmeshInfoCrashFix::Hooks
 				a_out,
 				[getInfoFn](const ObstacleNavMeshRef& a_entry) noexcept {
 					RE::BSNavmesh* bsNavmesh = a_entry.ptr ? static_cast<RE::BSNavmesh*>(a_entry.ptr) : nullptr;
-					if (bsNavmesh && getInfoFn && getInfoFn(bsNavmesh) != nullptr) [[likely]] {
-						return true;
-					}
-					ReportBrokenNavmesh(bsNavmesh, "Obstacle");
-					return false;
+					return IsUsableNavmesh(bsNavmesh, getInfoFn, "Obstacle");
 				});
 		}
 
@@ -531,6 +976,262 @@ namespace NavmeshInfoCrashFix::Hooks
 				}
 			}
 			return ok;
+		}
+
+		template <std::size_t Index>
+		void* Hook_GetOrCreateObstacleTaskData(void* a_manager, RE::BSNavmeshInfo* a_info) noexcept
+		{
+			if (!a_manager) [[unlikely]] {
+				return nullptr;
+			}
+			if (!a_info || a_info == EmptyNavmeshInfo()) [[unlikely]] {
+				ReportBrokenNavmesh(nullptr, "ObstacleTask", "null BSNavmeshInfo passed to NavMeshObstacleManager");
+				return nullptr;
+			}
+			if (IsNavmeshQuarantined(a_info->navMeshID)) [[unlikely]] {
+				ReportQuarantinedNavmesh(a_info->navMesh, a_info->navMeshID, "ObstacleTask");
+				return nullptr;
+			}
+			if (const auto orig = g_obstacleTaskLookupOrigs[Index].load(std::memory_order_relaxed)) [[likely]] {
+				return orig(a_manager, a_info);
+			}
+			return nullptr;
+		}
+
+		template <std::size_t Index>
+		void Hook_QueueObstacleUpdate(void* a_taskData, void* a_obstacleDataPtr, std::uint32_t a_opFlag) noexcept
+		{
+			if (!a_taskData) [[unlikely]] {
+				return;
+			}
+			if (const auto orig = g_obstacleTaskQueueOrigs[Index].load(std::memory_order_relaxed)) [[likely]] {
+				orig(a_taskData, a_obstacleDataPtr, a_opFlag);
+			}
+		}
+
+		template <class Array>
+		[[nodiscard]] Array* ExtractInfoOutputArray(void* a_outWrapper) noexcept
+		{
+			if (!a_outWrapper) {
+				return nullptr;
+			}
+			if (g_isSE.load(std::memory_order_relaxed)) {
+				const auto* level1 = *reinterpret_cast<Array* const* const*>(a_outWrapper);
+				return level1 ? *level1 : nullptr;
+			}
+			return *reinterpret_cast<Array* const*>(a_outWrapper);
+		}
+
+		template <class Array>
+		inline void PruneNullAndQuarantinedInfos(Array& a_out)
+		{
+			const RE::BSNavmeshInfo* emptySentinel = EmptyNavmeshInfo();
+			(void)NavmeshGuard::CompactValidEntries(
+				a_out,
+				[emptySentinel](const RE::BSNavmeshInfo* a_info) noexcept {
+					if (!a_info || a_info == emptySentinel) [[unlikely]] {
+						ReportBrokenNavmesh(nullptr, "InfoCollection", "null BSNavmeshInfo pushed by cell collector");
+						return false;
+					}
+					if (IsNavmeshQuarantined(a_info->navMeshID)) [[unlikely]] {
+						ReportQuarantinedNavmesh(a_info->navMesh, a_info->navMeshID, "InfoCollection");
+						return false;
+					}
+					return true;
+				});
+		}
+
+		template <class Array, auto* OrigArray, std::size_t Index>
+		bool Hook_CollectInfos(const void* a_cellNavMeshes, void* a_outWrapper)
+		{
+			const auto orig = (*OrigArray)[Index].load(std::memory_order_relaxed);
+			const bool ok = orig ? orig(a_cellNavMeshes, a_outWrapper) : false;
+			if (auto* outArray = ExtractInfoOutputArray<Array>(a_outWrapper); outArray && !outArray->empty()) {
+				PruneNullAndQuarantinedInfos(*outArray);
+				if (outArray->empty()) [[unlikely]] {
+					return false;
+				}
+			}
+			return ok;
+		}
+
+		void Hook_LoadNVNM(RE::BSNavmesh* a_navmesh, void* a_stream) noexcept
+		{
+			if (const auto orig = g_loadNvnmOrig.load(std::memory_order_relaxed)) {
+				orig(a_navmesh, a_stream);
+			}
+			if (!a_navmesh) {
+				return;
+			}
+			try {
+				const std::uint32_t formId = a_navmesh->QNavmeshID();
+				const bool          isDataLoaded = g_dataLoaded.load(std::memory_order_acquire);
+				if (!isDataLoaded && formId != 0) {
+					RecordStartupLoadedNavmeshId(formId);
+				}
+
+				const auto res = ValidateBSNavmesh(a_navmesh);
+				if (res.IsValid()) {
+					// A later plugin in load order cleanly overrode or repaired an earlier corrupt NAVM.
+					ClearNavmeshQuarantine(formId);
+
+					// For lazily loaded cells after kDataLoaded, surgically disconnect any portals
+					// pointing to null FormIDs or already-quarantined NavMeshes (100% lock-free).
+					if (isDataLoaded && g_repairBrokenPortals.load(std::memory_order_acquire)) {
+						auto&       tris = a_navmesh->triangles;
+						const auto& extraEdges = a_navmesh->extraEdgeInfo;
+						if (tris.data() && !tris.empty() && extraEdges.data() && !extraEdges.empty()) {
+							(void)NavmeshGuard::SanitizeNavmeshPortalEdges(
+								tris.size(),
+								[&tris](std::size_t a_i) noexcept {
+									const auto& t = tris[static_cast<std::uint32_t>(a_i)];
+									return NavmeshGuard::NavmeshTriangleData{
+										{ t.vertices[0], t.vertices[1], t.vertices[2] },
+										{ t.triangles[0], t.triangles[1], t.triangles[2] },
+										t.triangleFlags.underlying()
+									};
+								},
+								extraEdges.size(),
+								[&extraEdges](std::size_t a_i) noexcept {
+									const auto& e = extraEdges[static_cast<std::uint32_t>(a_i)];
+									return NavmeshGuard::NavmeshEdgePortalEntry{
+										e.type.underlying(),
+										e.portal.otherMeshID,
+										e.portal.triangle
+									};
+								},
+								[](std::uint32_t a_targetId, std::uint16_t) noexcept -> std::string_view {
+									if (a_targetId == 0) {
+										return "null target FormID";
+									}
+									if (IsNavmeshQuarantined(a_targetId)) {
+										return "quarantined target NavMesh";
+									}
+									return {};
+								},
+								[&tris](std::size_t a_triIdx, std::uint8_t a_edge) noexcept {
+									auto& t = tris[static_cast<std::uint32_t>(a_triIdx)];
+									static_assert(sizeof(t.triangleFlags) == sizeof(std::uint16_t));
+									static_assert(std::is_trivially_copyable_v<decltype(t.triangleFlags)>);
+									const std::uint16_t clearedFlags = static_cast<std::uint16_t>(
+										t.triangleFlags.underlying() & ~static_cast<std::uint16_t>(1u << a_edge));
+									std::memcpy(std::addressof(t.triangleFlags), &clearedFlags, sizeof(clearedFlags));
+									t.triangles[a_edge] = NavmeshGuard::kNoNeighborTriangle;
+								},
+								[formId](const NavmeshGuard::RepairedPortalEdge& a_repaired, std::string_view a_reason) {
+									SKSE::log::warn(
+										"NavmeshInfoCrashFix: disconnected broken portal edge on lazily loaded NavMesh 0x{:08X} (tri={}, edge={}, extraInfo={}, targetNavMesh=0x{:08X}, targetTri={}, reason=\"{}\").",
+										formId,
+										a_repaired.triangleIndex,
+										a_repaired.edgeIndex,
+										a_repaired.extraInfoIndex,
+										a_repaired.targetMeshId,
+										a_repaired.targetTriangle,
+										a_reason);
+								});
+						}
+					}
+					return;
+				}
+
+				// Neutralize corrupt grid immediately so even an OOM during formatting cannot leave it active.
+				NeutralizeCorruptNavmesh(a_navmesh);
+				std::string reason;
+				try {
+					reason = res.FormatReason();
+				} catch (...) {
+					reason.assign(res.DefectLabel());
+				}
+				SetNavmeshQuarantined(formId, reason);
+
+				if (!isDataLoaded) {
+					RecordPendingLoadFinding(formId, reason);
+				} else {
+					ReportBrokenNavmesh(a_navmesh, "LoadNVNM", reason, formId);
+				}
+			} catch (...) {
+				// Never allow C++ exceptions to unwind across raw call hooks into engine code.
+			}
+		}
+
+		template <bool HasExplicitTriangle>
+		[[nodiscard]] inline RE::BSPathingLocation* ConstructPathingLocationSafe(
+			RE::BSPathingLocation* a_this,
+			const RE::NiPoint3*    a_loc,
+			RE::BSNavmeshInfo*     a_info,
+			std::uint16_t          a_triangle) noexcept
+		{
+			if (!a_this) [[unlikely]] {
+				return nullptr;
+			}
+
+			RE::BSNavmeshInfo* effectiveInfo = a_info;
+			if (!effectiveInfo || effectiveInfo == EmptyNavmeshInfo()) [[unlikely]] {
+				ReportBrokenNavmesh(nullptr, "PathingLocation", "null BSNavmeshInfo passed to BSPathingLocation");
+				effectiveInfo = nullptr;
+			} else if (IsNavmeshQuarantined(effectiveInfo->navMeshID)) [[unlikely]] {
+				ReportQuarantinedNavmesh(
+					effectiveInfo->navMesh,
+					effectiveInfo->navMeshID,
+					"PathingLocation");
+				effectiveInfo = nullptr;
+			} else {
+				if constexpr (HasExplicitTriangle) {
+					if (const auto chainedB = g_pathingCtorBOrig.load(std::memory_order_relaxed)) [[unlikely]] {
+						return chainedB(a_this, a_loc, effectiveInfo, a_triangle);
+					}
+				} else {
+					if (const auto chainedA = g_pathingCtorAOrig.load(std::memory_order_relaxed)) [[unlikely]] {
+						return chainedA(a_this, a_loc, effectiveInfo);
+					}
+				}
+			}
+
+			a_this->location = a_loc ? *a_loc : RE::NiPoint3{};
+			a_this->navMeshInfo = effectiveInfo;
+			a_this->navMeshInfoArray = nullptr;
+
+			// Raw placement mirrors engine ctor: target memory is uninitialized (never DecRef prior garbage).
+			RE::BSPathingCell* cellPtr = effectiveInfo ? effectiveInfo->pathingCell.get() : nullptr;
+			static_assert(sizeof(a_this->pathingCell) == sizeof(cellPtr));
+			std::memcpy(std::addressof(a_this->pathingCell), &cellPtr, sizeof(cellPtr));
+			if (cellPtr) {
+				cellPtr->IncRef();
+			}
+
+			if constexpr (HasExplicitTriangle) {
+				a_this->triangle = effectiveInfo ? a_triangle : NavmeshGuard::kNoNeighborTriangle;
+			} else {
+				a_this->triangle = NavmeshGuard::kNoNeighborTriangle;
+			}
+			a_this->flags = 1;
+			a_this->clientData = 0;
+			return a_this;
+		}
+
+		RE::BSPathingLocation* SafePathingLocationCtorA(
+			RE::BSPathingLocation* a_this,
+			const RE::NiPoint3*    a_loc,
+			RE::BSNavmeshInfo*     a_info) noexcept
+		{
+			return ConstructPathingLocationSafe<false>(
+				a_this,
+				a_loc,
+				a_info,
+				NavmeshGuard::kNoNeighborTriangle);
+		}
+
+		RE::BSPathingLocation* SafePathingLocationCtorB(
+			RE::BSPathingLocation* a_this,
+			const RE::NiPoint3*    a_loc,
+			RE::BSNavmeshInfo*     a_info,
+			std::uint16_t          a_triangle) noexcept
+		{
+			return ConstructPathingLocationSafe<true>(
+				a_this,
+				a_loc,
+				a_info,
+				a_triangle);
 		}
 
 		[[nodiscard]] std::optional<std::size_t> KnownBfsCallOffset(std::string_view a_name) noexcept
@@ -559,7 +1260,7 @@ namespace NavmeshInfoCrashFix::Hooks
 
 		[[nodiscard]] bool IsOwnCallbackAddress(std::uintptr_t a_addr) noexcept
 		{
-			const std::array<std::uintptr_t, 8> ownCallbacks{
+			const std::array<std::uintptr_t, 33> ownCallbacks{
 				reinterpret_cast<std::uintptr_t>(&SafeGetNavmeshInfo_Bfs<&g_scrapBfsOrig>),
 				reinterpret_cast<std::uintptr_t>(&SafeGetNavmeshInfo_Bfs<&g_arrayBfsOrig>),
 				reinterpret_cast<std::uintptr_t>(&Hook_CollectNavmeshes<RE::BSScrapArray<RE::BSTSmartPointer<RE::BSNavmesh>>, &g_collectScrapOrig>),
@@ -568,6 +1269,31 @@ namespace NavmeshInfoCrashFix::Hooks
 				reinterpret_cast<std::uintptr_t>(&Hook_CollectObstacleNavmeshes<1>),
 				reinterpret_cast<std::uintptr_t>(&Hook_CollectObstacleNavmeshes<2>),
 				reinterpret_cast<std::uintptr_t>(&Hook_CollectObstacleNavmeshes<3>),
+				reinterpret_cast<std::uintptr_t>(&Hook_CollectInfos<RE::BSScrapArray<RE::BSNavmeshInfo*>, &g_collectScrapInfoOrigs, 0>),
+				reinterpret_cast<std::uintptr_t>(&Hook_CollectInfos<RE::BSScrapArray<RE::BSNavmeshInfo*>, &g_collectScrapInfoOrigs, 1>),
+				reinterpret_cast<std::uintptr_t>(&Hook_CollectInfos<RE::BSTArray<RE::BSNavmeshInfo*>, &g_collectArrayInfoOrigs, 0>),
+				reinterpret_cast<std::uintptr_t>(&Hook_CollectInfos<RE::BSTArray<RE::BSNavmeshInfo*>, &g_collectArrayInfoOrigs, 1>),
+				reinterpret_cast<std::uintptr_t>(&Hook_LoadNVNM),
+				reinterpret_cast<std::uintptr_t>(&SafePathingLocationCtorA),
+				reinterpret_cast<std::uintptr_t>(&SafePathingLocationCtorB),
+				reinterpret_cast<std::uintptr_t>(&Hook_GetOrCreateObstacleTaskData<0>),
+				reinterpret_cast<std::uintptr_t>(&Hook_GetOrCreateObstacleTaskData<1>),
+				reinterpret_cast<std::uintptr_t>(&Hook_GetOrCreateObstacleTaskData<2>),
+				reinterpret_cast<std::uintptr_t>(&Hook_GetOrCreateObstacleTaskData<3>),
+				reinterpret_cast<std::uintptr_t>(&Hook_GetOrCreateObstacleTaskData<4>),
+				reinterpret_cast<std::uintptr_t>(&Hook_GetOrCreateObstacleTaskData<5>),
+				reinterpret_cast<std::uintptr_t>(&Hook_GetOrCreateObstacleTaskData<6>),
+				reinterpret_cast<std::uintptr_t>(&Hook_GetOrCreateObstacleTaskData<7>),
+				reinterpret_cast<std::uintptr_t>(&Hook_GetOrCreateObstacleTaskData<8>),
+				reinterpret_cast<std::uintptr_t>(&Hook_QueueObstacleUpdate<0>),
+				reinterpret_cast<std::uintptr_t>(&Hook_QueueObstacleUpdate<1>),
+				reinterpret_cast<std::uintptr_t>(&Hook_QueueObstacleUpdate<2>),
+				reinterpret_cast<std::uintptr_t>(&Hook_QueueObstacleUpdate<3>),
+				reinterpret_cast<std::uintptr_t>(&Hook_QueueObstacleUpdate<4>),
+				reinterpret_cast<std::uintptr_t>(&Hook_QueueObstacleUpdate<5>),
+				reinterpret_cast<std::uintptr_t>(&Hook_QueueObstacleUpdate<6>),
+				reinterpret_cast<std::uintptr_t>(&Hook_QueueObstacleUpdate<7>),
+				reinterpret_cast<std::uintptr_t>(&Hook_QueueObstacleUpdate<8>),
 			};
 			for (const auto cb : ownCallbacks) {
 				if (a_addr == cb) {
@@ -608,12 +1334,7 @@ namespace NavmeshInfoCrashFix::Hooks
 
 		[[nodiscard]] bool IsValidChainedCodeTarget(std::uintptr_t a_target) noexcept
 		{
-			// Exclude execute-only PAGE_EXECUTE (0x10) before reading stub bytes:
-			// PAGE_EXECUTE_READ (0x20) | PAGE_EXECUTE_READWRITE (0x40) | PAGE_EXECUTE_WRITECOPY (0x80)
-			constexpr std::uint32_t kReadableExecMask = 0x000000E0u;
-			// PAGE_READONLY (0x02) | PAGE_READWRITE (0x04) | PAGE_WRITECOPY (0x08) | kReadableExecMask
-			constexpr std::uint32_t kReadableMask = 0x000000EEu;
-			constexpr int           kMaxRelayHops = 8;
+			constexpr int kMaxRelayHops = 8;
 
 			std::uintptr_t curr = a_target;
 			for (int hop = 0; hop <= kMaxRelayHops; ++hop) {
@@ -660,7 +1381,23 @@ namespace NavmeshInfoCrashFix::Hooks
 			std::string_view                        a_label,
 			std::string_view                        a_kind)
 		{
-			if (a_inspection.kind == NavmeshGuard::CallSiteMatchKind::kMismatch) {
+			NavmeshGuard::CallSiteInspection resolved = a_inspection;
+			if (resolved.kind == NavmeshGuard::CallSiteMatchKind::kChainedIndirectSlot) {
+				if (!QueryCommittedRegion(resolved.target, kReadableMask, sizeof(std::uintptr_t)).has_value()) {
+					SKSE::log::error(
+						"{}: existing {} indirect relay slot 0x{:X} at 0x{:X} is unreadable; aborting.",
+						a_label,
+						a_kind,
+						resolved.target,
+						a_patchSite);
+					return std::nullopt;
+				}
+				std::uintptr_t indirectDest = 0;
+				std::memcpy(&indirectDest, reinterpret_cast<const void*>(resolved.target), sizeof(indirectDest));
+				resolved = { NavmeshGuard::CallSiteMatchKind::kChainedTarget, indirectDest };
+			}
+
+			if (resolved.kind == NavmeshGuard::CallSiteMatchKind::kMismatch) {
 				SKSE::log::error(
 					"{}: {} signature verification failed at 0x{:X} (+0x{:X}); aborting.",
 					a_label,
@@ -669,13 +1406,13 @@ namespace NavmeshInfoCrashFix::Hooks
 					a_offset);
 				return std::nullopt;
 			}
-			if (a_inspection.kind == NavmeshGuard::CallSiteMatchKind::kChainedTarget) {
-				if (!IsValidChainedCodeTarget(a_inspection.target)) {
+			if (resolved.kind == NavmeshGuard::CallSiteMatchKind::kChainedTarget) {
+				if (!IsValidChainedCodeTarget(resolved.target)) {
 					SKSE::log::error(
 						"{}: existing {} target 0x{:X} at 0x{:X} is not valid executable code; aborting.",
 						a_label,
 						a_kind,
-						a_inspection.target,
+						resolved.target,
 						a_patchSite);
 					return std::nullopt;
 				}
@@ -684,18 +1421,18 @@ namespace NavmeshInfoCrashFix::Hooks
 					a_label,
 					a_kind,
 					a_patchSite,
-					a_inspection.target);
+					resolved.target);
 			}
 			return PreparedPatchTarget{
 				a_patchSite,
 				a_offset,
-				a_inspection.target,
-				a_inspection.kind == NavmeshGuard::CallSiteMatchKind::kChainedTarget,
+				resolved.target,
+				resolved.kind == NavmeshGuard::CallSiteMatchKind::kChainedTarget,
 				a_label
 			};
 		}
 
-		struct ObstacleCallerSpec
+		struct CallerPatchSpec
 		{
 			REL::VariantID   callerId;
 			std::size_t      offsetSe1597;
@@ -704,7 +1441,7 @@ namespace NavmeshInfoCrashFix::Hooks
 			std::string_view label;
 		};
 
-		[[nodiscard]] std::optional<std::size_t> KnownObstacleCallOffset(const ObstacleCallerSpec& a_spec) noexcept
+		[[nodiscard]] std::optional<std::size_t> KnownCallerPatchOffset(const CallerPatchSpec& a_spec) noexcept
 		{
 			const auto ver = REL::Module::get().version();
 			if (ver == SKSE::RUNTIME_SSE_1_7_104) {
@@ -719,18 +1456,25 @@ namespace NavmeshInfoCrashFix::Hooks
 			return std::nullopt;
 		}
 
-		[[nodiscard]] std::optional<PreparedPatchTarget> PrepareObstacleCallSite(
-			const ObstacleCallerSpec& a_spec,
-			std::uintptr_t            a_expectedCollectObstacle)
+		[[nodiscard]] std::optional<PreparedPatchTarget> PrepareCallerSite(
+			const CallerPatchSpec& a_spec,
+			std::uintptr_t         a_expectedTarget,
+			std::size_t            a_scanStart,
+			std::size_t            a_scanSize,
+			std::string_view       a_kind)
 		{
 			const auto callerAddr = REL::Relocation<std::uintptr_t>{ a_spec.callerId }.address();
 			if (!callerAddr) {
-				SKSE::log::error("{}: failed to resolve obstacle caller function address.", a_spec.label);
+				SKSE::log::error("{}: failed to resolve {} caller function address.", a_spec.label, a_kind);
 				return std::nullopt;
 			}
 
-			if (const auto knownOffset = KnownObstacleCallOffset(a_spec)) {
-				const std::uintptr_t           siteAddr = callerAddr + *knownOffset;
+			if (const auto knownOffset = KnownCallerPatchOffset(a_spec)) {
+				const std::uintptr_t siteAddr = callerAddr + *knownOffset;
+				if (!QueryCommittedRegion(siteAddr, kReadableExecMask, 5).has_value()) {
+					SKSE::log::error("{}: {} site 0x{:X} is not readable executable memory; aborting.", a_spec.label, a_kind, siteAddr);
+					return std::nullopt;
+				}
 				const std::span<const std::byte> siteBytes{
 					reinterpret_cast<const std::byte*>(siteAddr),
 					5
@@ -738,37 +1482,66 @@ namespace NavmeshInfoCrashFix::Hooks
 				const auto inspection = NavmeshGuard::InspectCallTargetSite(
 					siteBytes,
 					siteAddr,
-					a_expectedCollectObstacle);
-				return ValidateInspectionForChaining(inspection, siteAddr, *knownOffset, a_spec.label, "obstacle call");
+					a_expectedTarget);
+				return ValidateInspectionForChaining(inspection, siteAddr, *knownOffset, a_spec.label, a_kind);
 			}
 
-			constexpr std::size_t          kScanStart = 0x000;
-			constexpr std::size_t          kScanSize = 0x600;
+			const std::uintptr_t scanBase = callerAddr + a_scanStart;
+			const auto           remaining = QueryCommittedRegion(scanBase, kReadableExecMask, 5);
+			if (!remaining.has_value()) {
+				SKSE::log::error("{}: {} fallback scan window at 0x{:X} is unreadable; aborting.", a_spec.label, a_kind, scanBase);
+				return std::nullopt;
+			}
+
 			const std::span<const std::byte> codeWindow{
-				reinterpret_cast<const std::byte*>(callerAddr + kScanStart),
-				kScanSize
+				reinterpret_cast<const std::byte*>(scanBase),
+				(std::min)(a_scanSize, *remaining)
 			};
 
 			const auto relInWindow = NavmeshGuard::FindUniqueCallTargetSite(
 				codeWindow,
-				callerAddr + kScanStart,
-				a_expectedCollectObstacle);
+				scanBase,
+				a_expectedTarget);
 			if (!relInWindow.has_value()) {
 				SKSE::log::error(
-					"{}: unique CollectObstacleNavMeshes call site not found under 0x{:X}; aborting.",
+					"{}: unique {} call site not found under 0x{:X}; aborting.",
 					a_spec.label,
+					a_kind,
 					callerAddr);
 				return std::nullopt;
 			}
 
-			const std::size_t funcOffset = kScanStart + *relInWindow;
+			const std::size_t funcOffset = a_scanStart + *relInWindow;
 			return PreparedPatchTarget{
 				callerAddr + funcOffset,
 				funcOffset,
-				a_expectedCollectObstacle,
+				a_expectedTarget,
 				false,
 				a_spec.label
 			};
+		}
+
+		[[nodiscard]] std::optional<PreparedPatchTarget> PrepareLeafFunctionHook(
+			REL::VariantID             a_funcId,
+			std::span<const std::byte> a_expectedPrologue,
+			std::string_view           a_label)
+		{
+			const auto entryAddr = REL::Relocation<std::uintptr_t>{ a_funcId }.address();
+			if (!entryAddr) {
+				SKSE::log::error("{}: failed to resolve leaf function entry address.", a_label);
+				return std::nullopt;
+			}
+			const std::size_t requiredBytes = (std::max)(a_expectedPrologue.size(), std::size_t{ 16 });
+			if (!QueryCommittedRegion(entryAddr, kReadableExecMask, requiredBytes).has_value()) {
+				SKSE::log::error("{}: leaf function entry 0x{:X} is not readable executable memory; aborting.", a_label, entryAddr);
+				return std::nullopt;
+			}
+			const std::span<const std::byte> entryBytes{
+				reinterpret_cast<const std::byte*>(entryAddr),
+				requiredBytes
+			};
+			const auto inspection = NavmeshGuard::InspectLeafFunctionEntry(entryBytes, entryAddr, a_expectedPrologue);
+			return ValidateInspectionForChaining(inspection, entryAddr, 0, a_label, "leaf constructor");
 		}
 
 		[[nodiscard]] std::optional<PreparedPatchTarget> PrepareBfsGuard(
@@ -783,7 +1556,11 @@ namespace NavmeshInfoCrashFix::Hooks
 			}
 
 			if (const auto knownOffset = KnownBfsCallOffset(a_label)) {
-				const std::uintptr_t           siteAddr = funcAddr + *knownOffset;
+				const std::uintptr_t siteAddr = funcAddr + *knownOffset;
+				if (!QueryCommittedRegion(siteAddr, kReadableExecMask, 10).has_value()) {
+					SKSE::log::error("{}: BFS call site 0x{:X} is not readable executable memory; aborting.", a_label, siteAddr);
+					return std::nullopt;
+				}
 				const std::span<const std::byte> siteBytes{
 					reinterpret_cast<const std::byte*>(siteAddr),
 					10
@@ -795,18 +1572,24 @@ namespace NavmeshInfoCrashFix::Hooks
 				return ValidateInspectionForChaining(inspection, siteAddr, *knownOffset, a_label, "BFS call");
 			}
 
-			// Bounded fallback scan for unlisted SE/AE builds; stops cleanly at inter-function 0xCC padding.
-			const bool          isSe = REL::Module::IsSE();
-			const std::size_t   scanStart = 0x300;
-			const std::size_t   scanSize = isSe ? 0x400 : 0x580;
+			// Bounded fallback scan for unlisted SE/AE builds; clamped to committed region and 0xCC padding.
+			const bool           isSe = REL::Module::IsSE();
+			const std::size_t    scanStart = 0x300;
+			const std::size_t    scanSize = isSe ? 0x400 : 0x580;
+			const std::uintptr_t scanBase = funcAddr + scanStart;
+			const auto           remaining = QueryCommittedRegion(scanBase, kReadableExecMask, 10);
+			if (!remaining.has_value()) {
+				SKSE::log::error("{}: BFS fallback scan window at 0x{:X} is unreadable; aborting.", a_label, scanBase);
+				return std::nullopt;
+			}
 			const std::span<const std::byte> codeWindow{
-				reinterpret_cast<const std::byte*>(funcAddr + scanStart),
-				scanSize
+				reinterpret_cast<const std::byte*>(scanBase),
+				(std::min)(scanSize, *remaining)
 			};
 
 			if (const auto relInWindow = NavmeshGuard::FindUniqueBfsGetNavmeshInfoCall(
 					codeWindow,
-					funcAddr + scanStart,
+					scanBase,
 					a_expectedGetNavmeshInfo)) {
 				const std::size_t funcOffset = scanStart + *relInWindow;
 				return PreparedPatchTarget{
@@ -821,7 +1604,7 @@ namespace NavmeshInfoCrashFix::Hooks
 			// Fallback for unlisted SE/AE builds when an earlier plugin already chained the BFS callsite.
 			if (const auto chainedMatch = NavmeshGuard::FindUniqueBfsChainedCall(
 					codeWindow,
-					funcAddr + scanStart)) {
+					scanBase)) {
 				const std::size_t    funcOffset = scanStart + chainedMatch->offset;
 				const std::uintptr_t siteAddr = funcAddr + funcOffset;
 				return ValidateInspectionForChaining(
@@ -851,6 +1634,10 @@ namespace NavmeshInfoCrashFix::Hooks
 			const auto collectAddr = REL::Relocation<std::uintptr_t>{ a_collectFuncId }.address();
 			if (!thunkAddr || !collectAddr) {
 				SKSE::log::error("{}: failed to resolve thunk or target address.", a_label);
+				return std::nullopt;
+			}
+			if (!QueryCommittedRegion(thunkAddr, kReadableExecMask, kThunkSize).has_value()) {
+				SKSE::log::error("{}: wrapper thunk 0x{:X} is not readable executable memory; aborting.", a_label, thunkAddr);
 				return std::nullopt;
 			}
 
@@ -908,6 +1695,370 @@ namespace NavmeshInfoCrashFix::Hooks
 				 "obstacle null-info filter"),
 			 ...);
 		}
+
+		template <class Array, auto* OrigArray, std::size_t... Indices>
+		void CommitInfoCollectorHooks(
+			const std::array<PreparedPatchTarget, sizeof...(Indices)>& a_hooks,
+			std::string_view                                           a_description,
+			std::index_sequence<Indices...>)
+		{
+			(CommitPatchHook(
+				 a_hooks[Indices],
+				 PatchKind::kCall,
+				 (*OrigArray)[Indices],
+				 &Hook_CollectInfos<Array, OrigArray, Indices>,
+				 a_description),
+			 ...);
+		}
+
+		template <std::size_t... Indices>
+		void CommitObstacleTaskPairHooks(
+			const std::array<PreparedPatchTarget, sizeof...(Indices)>& a_lookupHooks,
+			const std::array<PreparedPatchTarget, sizeof...(Indices)>& a_queueHooks,
+			std::index_sequence<Indices...>)
+		{
+			(CommitPatchHook(
+				 a_lookupHooks[Indices],
+				 PatchKind::kCall,
+				 g_obstacleTaskLookupOrigs[Indices],
+				 &Hook_GetOrCreateObstacleTaskData<Indices>,
+				 "obstacle task null-info guard"),
+			 ...);
+			(CommitPatchHook(
+				 a_queueHooks[Indices],
+				 PatchKind::kCall,
+				 g_obstacleTaskQueueOrigs[Indices],
+				 &Hook_QueueObstacleUpdate<Indices>,
+				 "obstacle task null-target guard"),
+			 ...);
+		}
+
+		template <class FnPtr, class HookFn>
+		void CommitLeafBranchHook(
+			const PreparedPatchTarget& a_hook,
+			std::atomic<FnPtr*>&       a_origSlot,
+			HookFn*                    a_hookFn,
+			std::string_view           a_description)
+		{
+			a_origSlot.store(
+				a_hook.chained ? reinterpret_cast<FnPtr*>(a_hook.expectedTarget) : nullptr,
+				std::memory_order_release);
+			// Leaf constructors have 2+2+3=7 bytes across the first three instructions; skip the 5-byte boundary
+			// assert and pad bytes +5..+7 with 2 NOPs when unchained because HookFn never jumps to patchSite+5.
+			auto& trampoline = SKSE::GetTrampoline();
+			(void)trampoline.write_branch<5>(a_hook.patchSite, a_hookFn, true);
+			if (!a_hook.chained) {
+				static constexpr std::array<std::byte, 2> kNop2{ std::byte{ 0x90 }, std::byte{ 0x90 } };
+				REL::safe_write(a_hook.patchSite + 5, kNop2.data(), kNop2.size());
+			}
+			SKSE::log::info(
+				"{}: installed {} at 0x{:X}{}.",
+				a_hook.label,
+				a_description,
+				a_hook.patchSite,
+				a_hook.chained ? " (chained)" : "");
+		}
+
+		void RunStartupNavmeshScanAndFlushFindings() noexcept
+		{
+			try {
+				auto& state = State();
+
+				std::vector<PendingLoadFinding> pending;
+				std::vector<std::uint32_t>      startupLoadedIds;
+				{
+					std::scoped_lock lock{ state.reportMutex };
+					pending.swap(state.pendingLoadFindings);
+					startupLoadedIds.swap(state.startupLoadedNavmeshIds);
+				}
+
+				const bool                        scanEnabled = g_startupScanEnabled.load(std::memory_order_acquire);
+				const bool                        notifyHud = g_startupScanNotifyHud.load(std::memory_order_acquire);
+				std::size_t                       scannedCount = 0;
+				std::unordered_set<std::uint32_t> countedBrokenIds;
+
+				auto recordAndLogStartupFinding = [&](std::uint32_t a_formId, std::string_view a_reason) {
+					if (a_formId != 0) {
+						countedBrokenIds.insert(a_formId);
+					}
+					NavmeshGuard::BrokenNavmeshReportDecision decision{};
+					{
+						std::scoped_lock lock{ state.reportMutex };
+						decision = state.reportedTracker.RecordDetection(a_formId);
+						g_reportingSaturated.store(state.reportedTracker.IsSaturated(), std::memory_order_release);
+					}
+					if (!decision.shouldLog && !decision.shouldNotifyHud) {
+						return;
+					}
+					if (decision.logLimitReachedNow) {
+						SKSE::log::warn(
+							"NavmeshInfoCrashFix: unique broken-navmesh log limit ({}) reached; startup scan continues quarantining without further FormID log expansion.",
+							NavmeshGuard::ReportedNavmeshTracker::kMaxLoggedIds);
+						return;
+					}
+					std::string winningPlugin;
+					if (decision.shouldLog) {
+						winningPlugin = ResolveAndLogBrokenNavmeshDetails(a_formId, a_reason);
+					}
+					if (!scanEnabled && notifyHud && decision.shouldNotifyHud) {
+						EnqueueStartupHudNotification(
+							NavmeshGuard::FormatHudNotificationWithReason(a_formId, winningPlugin, a_reason));
+					}
+				};
+
+				for (const auto& finding : pending) {
+					if (const auto* form = RE::TESForm::LookupByID(finding.formId); form && form->IsDeleted()) {
+						continue;
+					}
+					recordAndLogStartupFinding(finding.formId, finding.reason);
+				}
+
+				if (!scanEnabled) {
+					SKSE::log::info("NavmeshInfoCrashFix: proactive kDataLoaded startup scan disabled via INI ([StartupScan] bEnabled=false).");
+					return;
+				}
+
+				auto* dataHandler = RE::TESDataHandler::GetSingleton();
+				if (!dataHandler) {
+					SKSE::log::warn("NavmeshInfoCrashFix: TESDataHandler unavailable at kDataLoaded; skipping proactive startup scan.");
+					return;
+				}
+
+				const bool repairPortals = g_repairBrokenPortals.load(std::memory_order_acquire);
+
+				// Skyrim stores NAVM records as CELL children rather than in TESDataHandler::GetFormArray<RE::NavMesh>(),
+				// which is normally empty. Resolve all NavMeshes captured during startup LoadNVNM (plus any formArray entries).
+				for (RE::NavMesh* nm : dataHandler->GetFormArray<RE::NavMesh>()) {
+					if (nm && !nm->IsDeleted()) {
+						startupLoadedIds.push_back(nm->GetFormID());
+					}
+				}
+				std::sort(startupLoadedIds.begin(), startupLoadedIds.end());
+				startupLoadedIds.erase(
+					std::unique(startupLoadedIds.begin(), startupLoadedIds.end()),
+					startupLoadedIds.end());
+
+				std::vector<RE::NavMesh*> navMeshes;
+				navMeshes.reserve(startupLoadedIds.size());
+				for (const std::uint32_t id : startupLoadedIds) {
+					if (auto* form = RE::TESForm::LookupByID(id); form && !form->IsDeleted()) {
+						if (auto* nm = form->As<RE::NavMesh>()) {
+							navMeshes.push_back(nm);
+						}
+					}
+				}
+
+				// Cache active NavMesh triangle counts during Pass 1 so Pass 2 avoids tens of
+				// thousands of global TESForm::LookupByID lock acquisitions.
+				std::unordered_map<std::uint32_t, std::uint32_t> activeTriCounts;
+				if (repairPortals) {
+					activeTriCounts.reserve(navMeshes.size());
+				}
+
+				for (RE::NavMesh* navMesh : navMeshes) {
+					if (!navMesh || navMesh->IsDeleted()) {
+						continue;
+					}
+					++scannedCount;
+
+					auto*               bsNavmesh = static_cast<RE::BSNavmesh*>(navMesh);
+					const std::uint32_t formId = navMesh->GetFormID();
+
+					// Preserve original LoadNVNM defect reason instead of re-validating a neutralized meshGrid.
+					if (countedBrokenIds.contains(formId)) {
+						continue;
+					}
+					if (IsNavmeshQuarantined(formId)) {
+						std::string existingReason;
+						{
+							std::scoped_lock lock{ state.reportMutex };
+							if (const auto it = state.quarantineReasons.find(formId); it != state.quarantineReasons.end()) {
+								existingReason = it->second;
+							}
+						}
+						recordAndLogStartupFinding(formId, existingReason.empty() ? "quarantined NavMesh" : existingReason);
+						continue;
+					}
+
+					const bool missingInfo = (QueryNavmeshInfoRaw(bsNavmesh) == nullptr);
+					const bool hasResidentGeometry =
+						(bsNavmesh->vertices.data() && !bsNavmesh->vertices.empty()) ||
+						(bsNavmesh->triangles.data() && !bsNavmesh->triangles.empty());
+
+					// If the engine already unloaded geometry for a previously validated NavMesh before kDataLoaded,
+					// only flag missing BSNavmeshInfo without falsely treating unloaded arrays as corrupt.
+					const auto structRes = hasResidentGeometry ? ValidateBSNavmesh(bsNavmesh) : NavmeshGuard::NavmeshValidationResult{};
+					if (!missingInfo && structRes.IsValid()) {
+						if (repairPortals && hasResidentGeometry) {
+							const std::uint32_t triCount = bsNavmesh->triangles.data() ?
+							                                   static_cast<std::uint32_t>(bsNavmesh->triangles.size()) :
+							                                   0u;
+							activeTriCounts.emplace(formId, triCount);
+						}
+						continue;
+					}
+
+					std::string reason;
+					if (!structRes.IsValid()) {
+						reason = structRes.FormatReason();
+						if (missingInfo) {
+							reason.append("; null BSNavmeshInfo");
+						}
+						NeutralizeCorruptNavmesh(bsNavmesh);
+						SetNavmeshQuarantined(formId, reason);
+					} else {
+						reason = "null BSNavmeshInfo";
+					}
+
+					recordAndLogStartupFinding(formId, reason);
+				}
+
+				std::size_t           repairedPortalEdges = 0;
+				std::size_t           repairedPortalLogs = 0;
+				constexpr std::size_t kMaxPortalRepairLogs = 64;
+
+				if (repairPortals) {
+					// Memoizes fallback TESForm::LookupByID results for target FormIDs absent from activeTriCounts.
+					struct FallbackTargetInfo
+					{
+						std::string_view staticDefect{};
+						std::uint32_t    triCount{ 0 };
+					};
+					std::unordered_map<std::uint32_t, FallbackTargetInfo> fallbackTargetCache;
+
+					auto classifyPortalTarget = [&](std::uint32_t a_targetId, std::uint16_t a_targetTri) -> std::string_view {
+						if (a_targetId == 0) {
+							return "null target FormID";
+						}
+						if (IsNavmeshQuarantined(a_targetId)) {
+							return "quarantined target NavMesh";
+						}
+						if (const auto it = activeTriCounts.find(a_targetId); it != activeTriCounts.end()) {
+							if (it->second > 0 && a_targetTri >= it->second) {
+								return "out-of-bounds target portal triangle";
+							}
+							return {};
+						}
+
+						auto [fbIt, inserted] = fallbackTargetCache.try_emplace(a_targetId);
+						if (inserted) {
+							const auto* targetForm = RE::TESForm::LookupByID(a_targetId);
+							if (!targetForm) {
+								// Unresolved FormIDs can exist in official ESMs (cut cells) and are
+								// handled cleanly by engine null checks + our runtime guards.
+								fbIt->second = {};
+							} else if (targetForm->IsDeleted()) {
+								fbIt->second.staticDefect = "deleted target NavMesh";
+							} else if (const auto* targetNav = targetForm->As<RE::NavMesh>()) {
+								const auto* targetBs = static_cast<const RE::BSNavmesh*>(targetNav);
+								fbIt->second.triCount = targetBs->triangles.data() ?
+								                            static_cast<std::uint32_t>(targetBs->triangles.size()) :
+								                            0u;
+							} else {
+								fbIt->second.staticDefect = "target FormID is not a NavMesh";
+							}
+						}
+
+						if (!fbIt->second.staticDefect.empty()) {
+							return fbIt->second.staticDefect;
+						}
+						// Only flag OOB when the target navmesh actually has loaded geometry (avoid false positives
+						// on valid but currently unloaded navmesh forms whose triangles array is empty).
+						if (fbIt->second.triCount > 0 && a_targetTri >= fbIt->second.triCount) {
+							return "out-of-bounds target portal triangle";
+						}
+						return {};
+					};
+
+					for (RE::NavMesh* navMesh : navMeshes) {
+						if (!navMesh || navMesh->IsDeleted()) {
+							continue;
+						}
+						const std::uint32_t formId = navMesh->GetFormID();
+						if (countedBrokenIds.contains(formId) || IsNavmeshQuarantined(formId)) {
+							continue;
+						}
+						auto*       bsNavmesh = static_cast<RE::BSNavmesh*>(navMesh);
+						auto&       tris = bsNavmesh->triangles;
+						const auto& extraEdges = bsNavmesh->extraEdgeInfo;
+						if (!tris.data() || tris.empty() || !extraEdges.data() || extraEdges.empty()) {
+							continue;
+						}
+
+						std::optional<std::string> lazySourcePlugin;
+						repairedPortalEdges += NavmeshGuard::SanitizeNavmeshPortalEdges(
+							tris.size(),
+							[&tris](std::size_t a_i) noexcept {
+								const auto& t = tris[static_cast<std::uint32_t>(a_i)];
+								return NavmeshGuard::NavmeshTriangleData{
+									{ t.vertices[0], t.vertices[1], t.vertices[2] },
+									{ t.triangles[0], t.triangles[1], t.triangles[2] },
+									t.triangleFlags.underlying()
+								};
+							},
+							extraEdges.size(),
+							[&extraEdges](std::size_t a_i) noexcept {
+								const auto& e = extraEdges[static_cast<std::uint32_t>(a_i)];
+								return NavmeshGuard::NavmeshEdgePortalEntry{
+									e.type.underlying(),
+									e.portal.otherMeshID,
+									e.portal.triangle
+								};
+							},
+							classifyPortalTarget,
+							[&tris](std::size_t a_triIdx, std::uint8_t a_edge) noexcept {
+								auto& t = tris[static_cast<std::uint32_t>(a_triIdx)];
+								static_assert(sizeof(t.triangleFlags) == sizeof(std::uint16_t));
+								static_assert(std::is_trivially_copyable_v<decltype(t.triangleFlags)>);
+								const std::uint16_t clearedFlags = static_cast<std::uint16_t>(
+									t.triangleFlags.underlying() & ~static_cast<std::uint16_t>(1u << a_edge));
+								std::memcpy(std::addressof(t.triangleFlags), &clearedFlags, sizeof(clearedFlags));
+								t.triangles[a_edge] = NavmeshGuard::kNoNeighborTriangle;
+							},
+							[&](const NavmeshGuard::RepairedPortalEdge& a_repaired, std::string_view a_reason) {
+								if (repairedPortalLogs < kMaxPortalRepairLogs) {
+									++repairedPortalLogs;
+									if (!lazySourcePlugin.has_value()) {
+										std::string plugin;
+										if (const auto* lastFile = navMesh->GetFile(-1)) {
+											plugin = NavmeshGuard::SanitizeLogField(lastFile->GetFilename());
+										}
+										lazySourcePlugin = std::move(plugin);
+									}
+									SKSE::log::warn(
+										"NavmeshInfoCrashFix: disconnected broken portal edge on NavMesh 0x{:08X} (plugin=\"{}\", tri={}, edge={}, extraInfo={}, targetNavMesh=0x{:08X}, targetTri={}, reason=\"{}\").",
+										formId,
+										lazySourcePlugin->empty() ? "<unknown>" : *lazySourcePlugin,
+										a_repaired.triangleIndex,
+										a_repaired.edgeIndex,
+										a_repaired.extraInfoIndex,
+										a_repaired.targetMeshId,
+										a_repaired.targetTriangle,
+										a_reason);
+								} else if (repairedPortalLogs == kMaxPortalRepairLogs) {
+									++repairedPortalLogs;
+									SKSE::log::warn(
+										"NavmeshInfoCrashFix: broken-portal log limit ({}) reached; continuing silent portal repairs.",
+										kMaxPortalRepairLogs);
+								}
+							});
+					}
+				}
+
+				const std::size_t brokenCount = countedBrokenIds.size();
+				SKSE::log::info(
+					"NavmeshInfoCrashFix: startup scan inspected {} active NavMesh form(s); {} broken NavMesh(es) safeguarded, {} broken portal link(s) repaired.",
+					scannedCount,
+					brokenCount,
+					repairedPortalEdges);
+
+				if ((brokenCount > 0 || repairedPortalEdges > 0) && notifyHud) {
+					EnqueueStartupHudNotification(NavmeshGuard::FormatStartupScanHudSummary(brokenCount, repairedPortalEdges));
+				}
+			} catch (...) {
+				SKSE::log::error("NavmeshInfoCrashFix: unexpected exception during kDataLoaded navmesh startup scan.");
+			}
+		}
 	}
 
 	bool Install()
@@ -916,29 +2067,113 @@ namespace NavmeshInfoCrashFix::Hooks
 			return true;
 		}
 
+		g_isSE.store(REL::Module::IsSE(), std::memory_order_release);
+		LoadIniConfiguration();
+
 		constexpr REL::VariantID kGetNavmeshInfoId{ 88631, 91061, 0 };
 		constexpr REL::VariantID kCollectScrapId{ 29887, 30696, 0 };
 		constexpr REL::VariantID kCollectArrayId{ 29888, 30697, 0 };
 		constexpr REL::VariantID kCollectScrapThunkId{ 29849, 30665, 0 };
 		constexpr REL::VariantID kCollectArrayThunkId{ 29848, 30664, 0 };
 		constexpr REL::VariantID kCollectObstacleId{ 29755, 30578, 0 };
+		constexpr REL::VariantID kLoadNvnmId{ 88662, 91099, 0 };
+		constexpr REL::VariantID kCollectScrapInfosId{ 29889, 30706, 0 };
+		constexpr REL::VariantID kCollectArrayInfosId{ 29890, 30707, 0 };
+		constexpr REL::VariantID kPathingCtorAId{ 87966, 90347, 0 };
+		constexpr REL::VariantID kPathingCtorBId{ 87967, 90348, 0 };
+		constexpr REL::VariantID kObstacleTaskLookupId{ 29645, 30478, 0 };
+		constexpr REL::VariantID kObstacleTaskQueueId{ 29792, 30608, 0 };
 
-		static constexpr std::array<ObstacleCallerSpec, 4> kObstacleCallers{
-			ObstacleCallerSpec{ REL::VariantID{ 29639, 30472, 0 }, 0x1C6, 0x206, 0x206, "ObstacleCellAttach" },
-			ObstacleCallerSpec{ REL::VariantID{ 29643, 30476, 0 }, 0x14A, 0x141, 0x141, "ObstacleAddOrUpdate" },
-			ObstacleCallerSpec{ REL::VariantID{ 29644, 30477, 0 }, 0x384, 0x33F, 0x33F, "ObstacleRefreshBounds" },
-			ObstacleCallerSpec{ REL::VariantID{ 29647, 30480, 0 }, 0x3F7, 0x318, 0x318, "ObstacleInsertQueued" },
+		static constexpr std::array<CallerPatchSpec, 4> kObstacleCallers{
+			CallerPatchSpec{ REL::VariantID{ 29639, 30472, 0 }, 0x1C6, 0x206, 0x206, "ObstacleCellAttach" },
+			CallerPatchSpec{ REL::VariantID{ 29643, 30476, 0 }, 0x14A, 0x141, 0x141, "ObstacleAddOrUpdate" },
+			CallerPatchSpec{ REL::VariantID{ 29644, 30477, 0 }, 0x384, 0x33F, 0x33F, "ObstacleRefreshBounds" },
+			CallerPatchSpec{ REL::VariantID{ 29647, 30480, 0 }, 0x3F7, 0x318, 0x318, "ObstacleInsertQueued" },
+		};
+		static constexpr CallerPatchSpec kLoadNvnmSpec{
+			REL::VariantID{ 29479, 30327, 0 }, 0x113, 0x113, 0x113, "NavMeshLoadNVNM"
+		};
+		static constexpr std::array<CallerPatchSpec, 2> kScrapInfoCallers{
+			CallerPatchSpec{ REL::VariantID{ 29902, 30632, 0 }, 0x68, 0x31, 0x31, "CollectScrapInfosPrimary" },
+			CallerPatchSpec{ REL::VariantID{ 29902, 30632, 0 }, 0xCF, 0x89, 0x89, "CollectScrapInfosSecondary" },
+		};
+		static constexpr std::array<CallerPatchSpec, 2> kArrayInfoCallers{
+			CallerPatchSpec{ REL::VariantID{ 29903, 30631, 0 }, 0x68, 0x31, 0x31, "CollectArrayInfosPrimary" },
+			CallerPatchSpec{ REL::VariantID{ 29903, 30631, 0 }, 0xCF, 0x89, 0x89, "CollectArrayInfosSecondary" },
+		};
+		struct ObstacleTaskPairSpec
+		{
+			CallerPatchSpec lookup;
+			CallerPatchSpec queue;
+			std::size_t     scanStart;
+			std::size_t     scanSize;
+		};
+		static constexpr std::array<ObstacleTaskPairSpec, 9> kObstacleTaskCallers{
+			ObstacleTaskPairSpec{
+				{ REL::VariantID{ 29638, 30471, 0 }, 0x126, 0x125, 0x125, "ObstacleTaskLookup_30471" },
+				{ REL::VariantID{ 29638, 30471, 0 }, 0x137, 0x136, 0x136, "ObstacleTaskQueue_30471" },
+				0x000, 0x300
+			},
+			ObstacleTaskPairSpec{
+				{ REL::VariantID{ 29639, 30472, 0 }, 0x21E, 0x24D, 0x24D, "ObstacleTaskLookup_30472" },
+				{ REL::VariantID{ 29639, 30472, 0 }, 0x22F, 0x25E, 0x25E, "ObstacleTaskQueue_30472" },
+				0x000, 0x400
+			},
+			ObstacleTaskPairSpec{
+				{ REL::VariantID{ 29640, 30473, 0 }, 0x126, 0x118, 0x118, "ObstacleTaskLookup_30473" },
+				{ REL::VariantID{ 29640, 30473, 0 }, 0x137, 0x129, 0x129, "ObstacleTaskQueue_30473" },
+				0x000, 0x300
+			},
+			ObstacleTaskPairSpec{
+				{ REL::VariantID{ 29643, 30476, 0 }, 0x060, 0x060, 0x060, "ObstacleTaskLookup_30476_Detach" },
+				{ REL::VariantID{ 29643, 30476, 0 }, 0x071, 0x071, 0x071, "ObstacleTaskQueue_30476_Detach" },
+				0x040, 0x060
+			},
+			ObstacleTaskPairSpec{
+				{ REL::VariantID{ 29643, 30476, 0 }, 0x1A2, 0x184, 0x184, "ObstacleTaskLookup_30476_Attach" },
+				{ REL::VariantID{ 29643, 30476, 0 }, 0x1B3, 0x195, 0x195, "ObstacleTaskQueue_30476_Attach" },
+				0x150, 0x0A0
+			},
+			ObstacleTaskPairSpec{
+				{ REL::VariantID{ 29644, 30477, 0 }, 0x0FE, 0x0FF, 0x0FF, "ObstacleTaskLookup_30477_Detach" },
+				{ REL::VariantID{ 29644, 30477, 0 }, 0x10F, 0x110, 0x110, "ObstacleTaskQueue_30477_Detach" },
+				0x0D0, 0x070
+			},
+			ObstacleTaskPairSpec{
+				{ REL::VariantID{ 29644, 30477, 0 }, 0x3D2, 0x382, 0x382, "ObstacleTaskLookup_30477_Attach" },
+				{ REL::VariantID{ 29644, 30477, 0 }, 0x3E3, 0x393, 0x393, "ObstacleTaskQueue_30477_Attach" },
+				0x340, 0x0E0
+			},
+			ObstacleTaskPairSpec{
+				{ REL::VariantID{ 29647, 30480, 0 }, 0x452, 0x362, 0x362, "ObstacleTaskLookup_30480" },
+				{ REL::VariantID{ 29647, 30480, 0 }, 0x464, 0x374, 0x374, "ObstacleTaskQueue_30480" },
+				0x000, 0x600
+			},
+			ObstacleTaskPairSpec{
+				{ REL::VariantID{ 29648, 30481, 0 }, 0x190, 0x1FE, 0x1FE, "ObstacleTaskLookup_30481" },
+				{ REL::VariantID{ 29648, 30481, 0 }, 0x1A1, 0x20F, 0x20F, "ObstacleTaskQueue_30481" },
+				0x000, 0x400
+			},
+		};
+		static constexpr std::array<std::byte, 16> kPathingLocationPrologue{
+			std::byte{ 0x8B }, std::byte{ 0x02 },
+			std::byte{ 0x89 }, std::byte{ 0x01 },
+			std::byte{ 0x8B }, std::byte{ 0x42 }, std::byte{ 0x04 },
+			std::byte{ 0x89 }, std::byte{ 0x41 }, std::byte{ 0x04 },
+			std::byte{ 0x8B }, std::byte{ 0x42 }, std::byte{ 0x08 },
+			std::byte{ 0x89 }, std::byte{ 0x41 }, std::byte{ 0x08 },
 		};
 
 		const auto getInfoAddr = REL::Relocation<std::uintptr_t>{ kGetNavmeshInfoId }.address();
-		if (!getInfoAddr) {
-			SKSE::log::error("NavmeshInfoCrashFix: failed to resolve BSNavmesh::GetNavmeshInfo.");
-			return false;
-		}
-
 		const auto collectObstacleAddr = REL::Relocation<std::uintptr_t>{ kCollectObstacleId }.address();
-		if (!collectObstacleAddr) {
-			SKSE::log::error("NavmeshInfoCrashFix: failed to resolve CollectObstacleNavMeshes.");
+		const auto loadNvnmAddr = REL::Relocation<std::uintptr_t>{ kLoadNvnmId }.address();
+		const auto collectScrapInfosAddr = REL::Relocation<std::uintptr_t>{ kCollectScrapInfosId }.address();
+		const auto collectArrayInfosAddr = REL::Relocation<std::uintptr_t>{ kCollectArrayInfosId }.address();
+		const auto obstacleTaskLookupAddr = REL::Relocation<std::uintptr_t>{ kObstacleTaskLookupId }.address();
+		const auto obstacleTaskQueueAddr = REL::Relocation<std::uintptr_t>{ kObstacleTaskQueueId }.address();
+		if (!getInfoAddr || !collectObstacleAddr || !loadNvnmAddr || !collectScrapInfosAddr || !collectArrayInfosAddr ||
+		    !obstacleTaskLookupAddr || !obstacleTaskQueueAddr) {
+			SKSE::log::error("NavmeshInfoCrashFix: failed to resolve required Address Library targets.");
 			return false;
 		}
 
@@ -948,14 +2183,17 @@ namespace NavmeshInfoCrashFix::Hooks
 		const auto arrayBfs = PrepareBfsGuard(kCollectArrayId, getInfoAddr, "CollectArrayNavmeshes");
 		const auto scrapWrap = PrepareCollectWrapper(kCollectScrapThunkId, kCollectScrapId, "CollectScrapNavmeshesWrapper");
 		const auto arrayWrap = PrepareCollectWrapper(kCollectArrayThunkId, kCollectArrayId, "CollectArrayNavmeshesWrapper");
-		if (!scrapBfs || !arrayBfs || !scrapWrap || !arrayWrap) {
+		const auto loadNvnmHook = PrepareCallerSite(kLoadNvnmSpec, loadNvnmAddr, 0xD0, 0x80, "LoadNVNM call");
+		const auto pathingCtorAHook = PrepareLeafFunctionHook(kPathingCtorAId, kPathingLocationPrologue, "BSPathingLocationCtorA");
+		const auto pathingCtorBHook = PrepareLeafFunctionHook(kPathingCtorBId, kPathingLocationPrologue, "BSPathingLocationCtorB");
+		if (!scrapBfs || !arrayBfs || !scrapWrap || !arrayWrap || !loadNvnmHook || !pathingCtorAHook || !pathingCtorBHook) {
 			SKSE::log::error("NavmeshInfoCrashFix: pre-patch validation failed; zero executable bytes were modified.");
 			return false;
 		}
 
 		std::array<PreparedPatchTarget, kObstacleCallers.size()> obstacleHooks{};
 		for (std::size_t i = 0; i < kObstacleCallers.size(); ++i) {
-			const auto prepared = PrepareObstacleCallSite(kObstacleCallers[i], collectObstacleAddr);
+			const auto prepared = PrepareCallerSite(kObstacleCallers[i], collectObstacleAddr, 0x000, 0x600, "obstacle call");
 			if (!prepared) {
 				SKSE::log::error("NavmeshInfoCrashFix: obstacle pre-patch validation failed; zero executable bytes were modified.");
 				return false;
@@ -963,8 +2201,37 @@ namespace NavmeshInfoCrashFix::Hooks
 			obstacleHooks[i] = *prepared;
 		}
 
-		// Worst-case 14-byte relay per distinct 5-byte hook callback (8 hooks * 14 = 112 bytes).
-		constexpr std::size_t kMaxTrampolineBytes = 8 * 14;
+		std::array<PreparedPatchTarget, 2> scrapInfoHooks{};
+		std::array<PreparedPatchTarget, 2> arrayInfoHooks{};
+		for (std::size_t i = 0; i < 2; ++i) {
+			const std::size_t scanStart = (i == 0) ? 0x10 : 0x70;
+			const std::size_t scanSize = (i == 0) ? 0x70 : 0xA0;
+			const auto scrapPrep = PrepareCallerSite(kScrapInfoCallers[i], collectScrapInfosAddr, scanStart, scanSize, "CollectScrapInfos call");
+			const auto arrayPrep = PrepareCallerSite(kArrayInfoCallers[i], collectArrayInfosAddr, scanStart, scanSize, "CollectArrayInfos call");
+			if (!scrapPrep || !arrayPrep) {
+				SKSE::log::error("NavmeshInfoCrashFix: info collector pre-patch validation failed; zero executable bytes were modified.");
+				return false;
+			}
+			scrapInfoHooks[i] = *scrapPrep;
+			arrayInfoHooks[i] = *arrayPrep;
+		}
+
+		std::array<PreparedPatchTarget, kObstacleTaskCallers.size()> obstacleTaskLookupHooks{};
+		std::array<PreparedPatchTarget, kObstacleTaskCallers.size()> obstacleTaskQueueHooks{};
+		for (std::size_t i = 0; i < kObstacleTaskCallers.size(); ++i) {
+			const auto& spec = kObstacleTaskCallers[i];
+			const auto  lookupPrep = PrepareCallerSite(spec.lookup, obstacleTaskLookupAddr, spec.scanStart, spec.scanSize, "obstacle task lookup call");
+			const auto  queuePrep = PrepareCallerSite(spec.queue, obstacleTaskQueueAddr, spec.scanStart, spec.scanSize, "obstacle task queue call");
+			if (!lookupPrep || !queuePrep) {
+				SKSE::log::error("NavmeshInfoCrashFix: obstacle task pre-patch validation failed; zero executable bytes were modified.");
+				return false;
+			}
+			obstacleTaskLookupHooks[i] = *lookupPrep;
+			obstacleTaskQueueHooks[i] = *queuePrep;
+		}
+
+		// Worst-case 14-byte relay per distinct 5-byte hook callback (33 hooks * 14 = 462 bytes).
+		constexpr std::size_t kMaxTrampolineBytes = 33 * 14;
 		auto&                  trampoline = SKSE::GetTrampoline();
 		if (trampoline.free_size() < kMaxTrampolineBytes) {
 			SKSE::log::error(
@@ -990,6 +2257,26 @@ namespace NavmeshInfoCrashFix::Hooks
 			g_collectArrayOrig,
 			&Hook_CollectNavmeshes<RE::BSTArray<RE::BSTSmartPointer<RE::BSNavmesh>>, &g_collectArrayOrig>,
 			"output null-info filter");
+		CommitPatchHook(
+			*loadNvnmHook,
+			PatchKind::kCall,
+			g_loadNvnmOrig,
+			&Hook_LoadNVNM,
+			"NVNM geometry validator");
+		CommitInfoCollectorHooks<RE::BSScrapArray<RE::BSNavmeshInfo*>, &g_collectScrapInfoOrigs>(
+			scrapInfoHooks,
+			"scrap info filter",
+			std::make_index_sequence<2>{});
+		CommitInfoCollectorHooks<RE::BSTArray<RE::BSNavmeshInfo*>, &g_collectArrayInfoOrigs>(
+			arrayInfoHooks,
+			"array info filter",
+			std::make_index_sequence<2>{});
+		CommitLeafBranchHook(*pathingCtorAHook, g_pathingCtorAOrig, &SafePathingLocationCtorA, "BSPathingLocation null-info guard");
+		CommitLeafBranchHook(*pathingCtorBHook, g_pathingCtorBOrig, &SafePathingLocationCtorB, "BSPathingLocation triangle null-info guard");
+		CommitObstacleTaskPairHooks(
+			obstacleTaskLookupHooks,
+			obstacleTaskQueueHooks,
+			std::make_index_sequence<kObstacleTaskCallers.size()>{});
 		g_hooksInstalled.store(true, std::memory_order_release);
 		return true;
 	}
@@ -1010,13 +2297,17 @@ namespace NavmeshInfoCrashFix::Hooks
 			return;
 		}
 
+		g_dataLoaded.store(true, std::memory_order_release);
+
 		if (auto* ui = RE::UI::GetSingleton()) {
 			if (!g_uiSinkRegistered.exchange(true, std::memory_order_acq_rel)) {
 				ui->AddEventSink(&MenuOpenCloseSink::GetSingleton());
 				SKSE::log::info("NavmeshInfoCrashFix: registered UI menu listener for deferred HUD alerts.");
 			}
+			RunStartupNavmeshScanAndFlushFindings();
 			FlushPendingHudNotifications(g_sessionGeneration.load(std::memory_order_acquire));
 		} else {
+			RunStartupNavmeshScanAndFlushFindings();
 			SKSE::log::warn("NavmeshInfoCrashFix: RE::UI singleton unavailable at kDataLoaded; HUD alerts may be unavailable.");
 		}
 	}

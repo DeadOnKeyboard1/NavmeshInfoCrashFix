@@ -6,12 +6,12 @@
 [![SKSE](https://img.shields.io/badge/SKSE-2.3.1-fe7d37?style=for-the-badge)](#end-user-requirements)
 [![License](https://img.shields.io/badge/LICENSE-GPL--3.0--OR--LATER-97ca00?style=for-the-badge)](LICENSE)
 
-Native SKSE plugin (`v1.0.0`) that prevents desktop crashes caused by null or unlinked `BSNavmeshInfo*` entries during Skyrim navmesh pathfinding, collection, and obstacle pruning, while reporting the offending plugin, FormID, and cell coordinates safely on the main thread.
+Native SKSE plugin (`v2.0.0`) that prevents desktop crashes caused by null, unlinked, or structurally corrupt `BSNavmesh` / `BSNavmeshInfo*` records during Skyrim navmesh loading, pathfinding, collection, obstacle pruning, and `BSPathingLocation` construction, while reporting the offending plugin, FormID, defect reason, and cell coordinates safely on the main thread.
 
 - **Primary Target:** Skyrim Anniversary Edition **1.7.104.0** (SKSE64 2.3.1, Address Library v5)
 - **Target Scope:** Universal Flat-Rim SE/AE single DLL (`AddressLibrary=yes`, `NoStructUse=yes`, `AddressLibraryV5=yes`, `ENABLE_SKYRIM_VR=OFF`)
 - **Author:** DoK
-- **Standalone Plugin:** Requires only the DLL (plus matching PDB for crash loggers); no ESP/ESL/BSA or external assets are required.
+- **Standalone Plugin:** Requires only the DLL (plus matching PDB for crash loggers and optional `NavmeshInfoCrashFix.ini`); no ESP/ESL/BSA or external assets are required.
 
 ---
 
@@ -19,6 +19,23 @@ Native SKSE plugin (`v1.0.0`) that prevents desktop crashes caused by null or un
 
 - [SKSE64](https://skse.silverlock.org/) matching your Skyrim executable (`2.3.1` for `1.7.104.0`, `2.2.8` for `1.6.1170.0`, `2.0.20` for `1.5.97.0`)
 - [Address Library for SKSE Plugins](https://www.nexusmods.com/skyrimspecialedition/mods/32444)
+
+---
+
+## Configuration (`NavmeshInfoCrashFix.ini`)
+
+Place `NavmeshInfoCrashFix.ini` next to `NavmeshInfoCrashFix.dll` inside `Data/SKSE/Plugins/` (if omitted, all options default to `true`):
+
+```ini
+[StartupScan]
+bEnabled = true
+bRepairBrokenPortals = true
+bNotifyHud = true
+```
+
+- **`bEnabled`**: Runs a proactive scan over all active `NavMesh` forms right after `kDataLoaded`, safeguarding and logging missing `BSNavmeshInfo` pointers or corrupt geometry before gameplay starts. Set to `false` to rely strictly on `LoadNVNM` validation and reactive runtime hooks.
+- **`bRepairBrokenPortals`**: During the startup scan, surgically disconnects individual cross-mesh portal edges that point to out-of-bounds target triangles or deleted/quarantined `NavMesh` forms without quarantining the healthy source cell.
+- **`bNotifyHud`**: Displays a one-time HUD summary once in-game if the startup scan safeguarded broken navmeshes or repaired broken portals (or individual alerts for early `LoadNVNM` findings when `bEnabled = false`). Full details are always written to `NavmeshInfoCrashFix.log`.
 
 ---
 
@@ -35,11 +52,16 @@ Native SKSE plugin (`v1.0.0`) that prevents desktop crashes caused by null or un
 
 ## Technical Summary & Compatibility Method
 
-- Hooks 8 verified engine call/tail-jump sites (`RE::REL::RelocationID` / `VariantOffset`):
-  - `CollectScrapNavmeshes` & `CollectArrayNavmeshes` BFS `BSNavmesh::GetNavmeshInfo` calls + wrapper tail-jump targets (with multi-runtime instruction verification & chained-relay fallback)
-  - All 4 callers of `CollectObstacleNavMeshes` (filters null `BSNavmesh` pointers / null navmesh info out of obstacle arrays)
-- Preserves third-party hook chaining across all 8 hook sites via atomic original-target dispatch and chained executable stub verification.
-- Queues broken/unresolvable `NavMesh` diagnostics to Skyrim's main-thread task interface (`SKSE::GetTaskInterface()->AddTask`) using thread-local deduplication and session-generation tracking, logging plugin provenance, runtime/local FormID, cell/editor ID, and worldspace/grid coordinates to the SKSE log and showing a HUD notice once per broken form per session.
+- Validates and commits **33 verified engine hook sites** using a two-phase validate-before-commit pipeline (`RE::REL::RelocationID` / `VariantID`):
+  - **2 BFS guards:** `CollectScrapNavmeshes` & `CollectArrayNavmeshes` `BSNavmesh::GetNavmeshInfo` call sites (returning a zeroed read-only `BSNavmeshInfo` fallback on null/quarantined meshes)
+  - **2 collection wrappers:** `CollectScrapNavmeshes` & `CollectArrayNavmeshes` wrapper tail-jumps (in-place pruning without foreign allocator growth)
+  - **4 obstacle callers:** All 4 callers of `CollectObstacleNavMeshes` (filters null/quarantined `BSNavmesh` references cleanly with proper intrusive refcount release)
+  - **4 info-collector callers:** Primary & secondary callers of `CollectScrapInfos` and `CollectArrayInfos` (prunes null/quarantined `BSNavmeshInfo*` entries)
+  - **1 NVNM geometry validator:** `LoadNVNM` call site (validates vertices, triangles, edge links, door portals, closed doors, cover triangles, and `meshGrid` invariants on load, neutralizing corrupt geometry/links before `BSNavmeshInfo` creation and quarantining broken FormIDs via a lock-free 512-bit Bloom filter + seqlock inline lookup)
+  - **2 leaf constructor guards:** Both `BSPathingLocation` constructors (safely handle null or quarantined `BSNavmeshInfo*` inputs)
+  - **18 paired obstacle-task guards:** All 9 callers of `NavMeshObstacleManager::GetOrCreateObstacleTaskData` (SE `29645` / AE `30478`) and its paired `QueueObstacleUpdate` (SE `29792` / AE `30608`), covering detach/cleanup loops (`30471`, `30473`, `30476`, `30477`, `30481`) as well as attach loops (`30472`, `30476`, `30477`, `30480`)
+- Preserves third-party hook chaining across all 33 hook sites via atomic original-target dispatch and executable relay verification (including `E9`, `EB`, 14-byte inline `FF 25`, and 6-byte RIP-relative `FF 25` indirect slots).
+- Queues broken/unresolvable `NavMesh` diagnostics to Skyrim's main-thread task interface (`SKSE::GetTaskInterface()->AddTask`) using lock-free thread-local deduplication and session-generation tracking, logging plugin provenance, runtime/local FormID, defect reason, cell/editor ID, and worldspace/grid coordinates to the SKSE log and showing deferred HUD notices cleanly once in-game.
 
 ---
 
@@ -77,6 +99,7 @@ Dependencies (`vcpkg.json` manifest using upstream baseline `00c5775211f45cd08b3
 Output artifacts:
 - `build/relwithdebinfo/NavmeshInfoCrashFix.dll`
 - `build/relwithdebinfo/NavmeshInfoCrashFix.pdb`
+- `build/relwithdebinfo/NavmeshInfoCrashFix.ini`
 - `build/relwithdebinfo/NavmeshGuardTests.exe`
 
 ---

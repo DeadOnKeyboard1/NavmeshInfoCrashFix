@@ -57,5 +57,18 @@ Statically Linked / Upstream Notices Required for Distribution:
    PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
    PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
    LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
-   NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+   NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF SUCH
    SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+3. spdlog (and bundled fmt)
+   Repository: https://github.com/gabime/spdlog
+   License: MIT License (Copyright (c) 2016 Gabi Melman)
+
+4. rapidcsv
+   Repository: https://github.com/d99kris/rapidcsv
+   License: BSD-3-Clause License (Copyright (c) 2017-2025 Kristofer Berggren)
+
+5. DirectXMath & DirectXTK
+   Repositories: https://github.com/microsoft/DirectXMath
+                 https://github.com/microsoft/DirectXTK
+   License: MIT License (Copyright (c) Microsoft Corporation)
