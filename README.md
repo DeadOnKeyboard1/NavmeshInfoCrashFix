@@ -6,7 +6,7 @@
 [![SKSE](https://img.shields.io/badge/SKSE-2.3.1-fe7d37?style=for-the-badge)](#end-user-requirements)
 [![License](https://img.shields.io/badge/LICENSE-GPL--3.0--OR--LATER-97ca00?style=for-the-badge)](LICENSE)
 
-Native SKSE plugin (`v2.0.0`) that prevents desktop crashes caused by null, unlinked, or structurally corrupt `BSNavmesh` / `BSNavmeshInfo*` records during Skyrim navmesh loading, pathfinding, collection, obstacle pruning, and `BSPathingLocation` construction, while reporting the offending plugin, FormID, defect reason, and cell coordinates safely on the main thread.
+Native SKSE plugin (`v2.1.0`) that prevents desktop crashes caused by null, unlinked, or structurally corrupt `BSNavmesh` / `BSNavmeshInfo*` records during Skyrim navmesh loading, pathfinding, collection, obstacle pruning, and `BSPathingLocation` construction, while reporting the offending plugin, FormID, defect reason, and cell coordinates safely on the main thread.
 
 - **Primary Target:** Skyrim Anniversary Edition **1.7.104.0** (SKSE64 2.3.1, Address Library v5)
 - **Target Scope:** Universal Flat-Rim SE/AE single DLL (`AddressLibrary=yes`, `NoStructUse=yes`, `AddressLibraryV5=yes`, `ENABLE_SKYRIM_VR=OFF`)
@@ -31,11 +31,20 @@ Place `NavmeshInfoCrashFix.ini` next to `NavmeshInfoCrashFix.dll` inside `Data/S
 bEnabled = true
 bRepairBrokenPortals = true
 bNotifyHud = true
+
+[VisualDebugger]
+bEnabled = true
+bPromptOnFinding = true
+bShow3DMarkers = true
+bShow3DLabels = true
+sToggleKey = F8
+sLanguage = auto
 ```
 
 - **`bEnabled`**: Runs a proactive scan over all active `NavMesh` forms right after `kDataLoaded`, safeguarding and logging missing `BSNavmeshInfo` pointers or corrupt geometry before gameplay starts. Set to `false` to rely strictly on `LoadNVNM` validation and reactive runtime hooks.
 - **`bRepairBrokenPortals`**: During the startup scan, surgically disconnects individual cross-mesh portal edges that point to out-of-bounds target triangles or deleted/quarantined `NavMesh` forms without quarantining the healthy source cell.
 - **`bNotifyHud`**: Displays a one-time HUD summary once in-game if the startup scan safeguarded broken navmeshes or repaired broken portals (or individual alerts for early `LoadNVNM` findings when `bEnabled = false`). Full details are always written to `NavmeshInfoCrashFix.log`.
+- **`[VisualDebugger]` (`bEnabled`, `bPromptOnFinding`, `bShow3DMarkers`, `bShow3DLabels`, `sToggleKey`, `sLanguage`)**: Optional localized D3D11/ImGui overlay with glowing 3D triangle/portal highlights, a "Yes (Teleport) / Open List / Cancel" confirmation popup on finding, 1-click teleport directly to the defect, configurable toggle hotkey (default `F8`), and automatic Skyrim language detection across all 10 Skyrim languages (falling back to English if unrecognized). Set `[VisualDebugger] bEnabled = false` to disable the D3D11 hook completely.
 
 ---
 
@@ -75,7 +84,7 @@ bNotifyHud = true
   - **Preset:** Flat-Rim (`ENABLE_SKYRIM_SE=ON`, `ENABLE_SKYRIM_AE=ON`, `ENABLE_SKYRIM_VR=OFF`, `SKSE_SUPPORT_PATCH_SAFETY=ON`, `SKSE_SUPPORT_XBYAK=OFF`)
 
 Dependencies (`vcpkg.json` manifest using upstream baseline `00c5775211f45cd08b37fce0484b4cb940e422ab`):
-- `spdlog` (`wchar`), `rapidcsv`, `directxmath`, `directxtk`
+- `spdlog` (`wchar`), `rapidcsv`, `directxmath`, `directxtk`, `imgui` (`dx11-binding`, `win32-binding`)
 
 ---
 

@@ -1,6 +1,7 @@
 #include "Hooks.h"
 
 #include "NavmeshGuardLogic.h"
+#include "VisualDebugger.h"
 
 #include <REX/W32/KERNEL32.h>
 
@@ -213,7 +214,8 @@ namespace NavmeshInfoCrashFix::Hooks
 
 				std::ifstream file(iniPath, std::ios::binary);
 				if (!file.is_open()) {
-					SKSE::log::info("NavmeshInfoCrashFix: NavmeshInfoCrashFix.ini not found; using default StartupScan settings (bEnabled=true, bNotifyHud=true).");
+					VisualDebugger::Configure(VisualLogic::VisualDebuggerSettings{});
+					SKSE::log::info("NavmeshInfoCrashFix: NavmeshInfoCrashFix.ini not found; using default StartupScan and VisualDebugger settings.");
 					return;
 				}
 
@@ -221,14 +223,21 @@ namespace NavmeshInfoCrashFix::Hooks
 					(std::istreambuf_iterator<char>(file)),
 					std::istreambuf_iterator<char>());
 				const auto settings = NavmeshGuard::ParseStartupScanIni(content);
+				const auto visSettings = VisualLogic::ParseVisualDebuggerIni(content);
 				g_startupScanEnabled.store(settings.enabled, std::memory_order_release);
 				g_startupScanNotifyHud.store(settings.notifyHud, std::memory_order_release);
 				g_repairBrokenPortals.store(settings.repairBrokenPortals, std::memory_order_release);
+				VisualDebugger::Configure(visSettings);
 				SKSE::log::info(
-					"NavmeshInfoCrashFix: loaded INI configuration ([StartupScan] bEnabled={}, bRepairBrokenPortals={}, bNotifyHud={}).",
+					"NavmeshInfoCrashFix: loaded INI configuration ([StartupScan] bEnabled={}, bRepairBrokenPortals={}, bNotifyHud={} | [VisualDebugger] bEnabled={}, bPromptOnFinding={}, bShow3DMarkers={}, sToggleKey={}, sLanguage={}).",
 					settings.enabled ? "true" : "false",
 					settings.repairBrokenPortals ? "true" : "false",
-					settings.notifyHud ? "true" : "false");
+					settings.notifyHud ? "true" : "false",
+					visSettings.enabled ? "true" : "false",
+					visSettings.promptOnFinding ? "true" : "false",
+					visSettings.show3DMarkers ? "true" : "false",
+					visSettings.toggleKeyName,
+					visSettings.languageSetting);
 			} catch (...) {
 				SKSE::log::warn("NavmeshInfoCrashFix: failed to read NavmeshInfoCrashFix.ini; using default StartupScan settings.");
 			}
@@ -281,6 +290,7 @@ namespace NavmeshInfoCrashFix::Hooks
 				std::erase_if(state.pendingLoadFindings, [a_formId](const PendingLoadFinding& a_item) {
 					return a_item.formId == a_formId;
 				});
+				VisualDebugger::EraseGeometrySnapshot(a_formId);
 				if (state.quarantinedIds.empty()) {
 					g_quarantineLookup.Clear();
 				} else {
@@ -414,6 +424,160 @@ namespace NavmeshInfoCrashFix::Hooks
 				a_navmesh->meshGrid.gridData.data() != nullptr);
 		}
 
+		[[nodiscard]] VisualLogic::GeometrySnapshot CaptureNavmeshGeometry(
+			const RE::BSNavmesh* a_navmesh,
+			std::size_t          a_preferredTriIdx = (std::numeric_limits<std::size_t>::max)()) noexcept
+		{
+			VisualLogic::GeometrySnapshot snap{};
+			if (!a_navmesh || !a_navmesh->vertices.data() || a_navmesh->vertices.empty()) {
+				return snap;
+			}
+			const auto& verts = a_navmesh->vertices;
+			const auto& tris = a_navmesh->triangles;
+
+			float minX = (std::numeric_limits<float>::max)();
+			float minY = (std::numeric_limits<float>::max)();
+			float minZ = (std::numeric_limits<float>::max)();
+			float maxX = -(std::numeric_limits<float>::max)();
+			float maxY = -(std::numeric_limits<float>::max)();
+			float maxZ = -(std::numeric_limits<float>::max)();
+			std::size_t finiteVerts = 0;
+
+			const std::uint32_t safeVertCount = (std::min)(verts.size(), std::uint32_t{ 65536u });
+			for (std::uint32_t i = 0; i < safeVertCount; ++i) {
+				const auto& p = verts[i].location;
+				const VisualLogic::Vec3f v{ p.x, p.y, p.z };
+				if (!VisualLogic::IsFiniteVec3(v)) {
+					continue;
+				}
+				minX = (std::min)(minX, v.x);
+				minY = (std::min)(minY, v.y);
+				minZ = (std::min)(minZ, v.z);
+				maxX = (std::max)(maxX, v.x);
+				maxY = (std::max)(maxY, v.y);
+				maxZ = (std::max)(maxZ, v.z);
+				++finiteVerts;
+			}
+
+			if (finiteVerts > 0) {
+				snap.hasBounds = true;
+				snap.boundsMin = { minX, minY, minZ };
+				snap.boundsMax = { maxX, maxY, maxZ };
+			}
+
+			auto tryCopyTri = [&](std::size_t a_triIdx) -> bool {
+				if (!tris.data() || a_triIdx >= tris.size()) {
+					return false;
+				}
+				const auto& t = tris[static_cast<std::uint32_t>(a_triIdx)];
+				for (int k = 0; k < 3; ++k) {
+					if (t.vertices[k] >= verts.size()) {
+						return false;
+					}
+					const auto& p = verts[t.vertices[k]].location;
+					const VisualLogic::Vec3f v{ p.x, p.y, p.z };
+					if (!VisualLogic::IsFiniteVec3(v)) {
+						return false;
+					}
+					snap.tri[k] = v;
+				}
+				snap.hasTriangle = true;
+				return true;
+			};
+
+			if (a_preferredTriIdx < tris.size()) {
+				(void)tryCopyTri(a_preferredTriIdx);
+			}
+			if (!snap.hasTriangle && tris.data() && !tris.empty()) {
+				const std::size_t limit = (std::min)(static_cast<std::size_t>(tris.size()), std::size_t{ 16 });
+				for (std::size_t i = 0; i < limit; ++i) {
+					if (tryCopyTri(i)) {
+						break;
+					}
+				}
+			}
+			return snap;
+		}
+
+		[[nodiscard]] VisualLogic::GeometrySnapshot CapturePortalEdgeGeometry(
+			const RE::BSNavmesh* a_navmesh,
+			std::size_t          a_triIdx,
+			std::uint8_t         a_edgeIdx) noexcept
+		{
+			VisualLogic::GeometrySnapshot snap{};
+			if (!a_navmesh || !a_navmesh->vertices.data() || !a_navmesh->triangles.data()) {
+				return snap;
+			}
+			const auto& verts = a_navmesh->vertices;
+			const auto& tris = a_navmesh->triangles;
+			if (a_triIdx >= tris.size() || a_edgeIdx > 2u) {
+				return snap;
+			}
+			const auto& t = tris[static_cast<std::uint32_t>(a_triIdx)];
+			for (int k = 0; k < 3; ++k) {
+				if (t.vertices[k] >= verts.size()) {
+					return snap;
+				}
+				const auto& p = verts[t.vertices[k]].location;
+				const VisualLogic::Vec3f v{ p.x, p.y, p.z };
+				if (!VisualLogic::IsFiniteVec3(v)) {
+					return snap;
+				}
+				snap.tri[k] = v;
+			}
+			snap.hasTriangle = true;
+			snap.highlightEdge = a_edgeIdx;
+			return snap;
+		}
+
+		void PopulateCellMetadata(const RE::NavMesh* a_navMesh, VisualDebugger::FindingRecord& a_out) noexcept
+		{
+			try {
+				if (!a_navMesh) {
+					return;
+				}
+				if (const auto* lastFile = a_navMesh->GetFile(-1)) {
+					a_out.pluginName = NavmeshGuard::SanitizeLogField(lastFile->GetFilename());
+				}
+				if (const auto* cell = static_cast<RE::TESChildCell*>(const_cast<RE::NavMesh*>(a_navMesh))->GetSaveParentCell()) {
+					a_out.cellFormId = cell->GetFormID();
+					if (const char* namePtr = cell->GetName(); namePtr && namePtr[0] != '\0') {
+						a_out.cellDisplayName = NavmeshGuard::SanitizeLogField(namePtr);
+					}
+					if (const char* edidPtr = cell->GetFormEditorID(); edidPtr && edidPtr[0] != '\0') {
+						a_out.cellEditorId = NavmeshGuard::SanitizeLogField(edidPtr);
+						if (a_out.cellDisplayName.empty()) {
+							a_out.cellDisplayName = a_out.cellEditorId;
+						}
+					}
+					a_out.isExterior = cell->IsExteriorCell();
+					if (a_out.isExterior) {
+						if (const auto* coords = const_cast<RE::TESObjectCELL*>(cell)->GetCoordinates()) {
+							a_out.hasExteriorCoords = true;
+							a_out.cellX = coords->cellX;
+							a_out.cellY = coords->cellY;
+						}
+						if (const auto* ws = cell->GetRuntimeData().worldSpace) {
+							a_out.worldspaceFormId = ws->GetFormID();
+							std::string wsLabel;
+							if (const char* wsName = ws->GetName(); wsName && wsName[0] != '\0') {
+								wsLabel = NavmeshGuard::SanitizeLogField(wsName);
+							} else if (const char* wsEdid = ws->GetFormEditorID(); wsEdid && wsEdid[0] != '\0') {
+								wsLabel = NavmeshGuard::SanitizeLogField(wsEdid);
+							}
+							if (!wsLabel.empty()) {
+								if (a_out.cellDisplayName.empty() ||
+								    NavmeshGuard::ini_detail::EqualsIgnoreCaseAscii(a_out.cellDisplayName, "Wilderness")) {
+									a_out.cellDisplayName = std::move(wsLabel);
+								}
+							}
+						}
+					}
+				}
+			} catch (...) {
+			}
+		}
+
 		// Single-threaded neutralization at LoadNVNM or kDataLoaded startup scan:
 		// 1. Disables meshGrid (gridSize = 0, inverted FLT_MAX bounds) so GetGridAABB /
 		//    FindTriangleAtPointAccepted return false cleanly while keeping gridData's heap intact.
@@ -501,6 +665,7 @@ namespace NavmeshInfoCrashFix::Hooks
 				state.pendingHudMessages.clear();
 				g_reportingSaturated.store(false, std::memory_order_release);
 				g_hasPendingHud.store(false, std::memory_order_release);
+				VisualDebugger::OnLoadTransition();
 			} catch (...) {
 			}
 		}
@@ -606,6 +771,7 @@ namespace NavmeshInfoCrashFix::Hooks
 					if (!a_event) {
 						return RE::BSEventNotifyControl::kContinue;
 					}
+					VisualDebugger::OnMenuOpenClose(a_event);
 
 					if (a_event->opening && a_event->menuName == RE::MainMenu::MENU_NAME) {
 						ResetReportingForLoadTransition();
@@ -635,7 +801,8 @@ namespace NavmeshInfoCrashFix::Hooks
 
 		[[nodiscard]] std::string ResolveAndLogBrokenNavmeshDetails(
 			std::uint32_t    a_formId,
-			std::string_view a_reason)
+			std::string_view a_reason,
+			bool             a_isStartupPhase = false)
 		{
 			std::string winningPlugin;
 			if (a_formId == 0) {
@@ -733,6 +900,23 @@ namespace NavmeshInfoCrashFix::Hooks
 						form->IsDeleted() ? "true" : "false",
 						safeReason);
 				}
+
+				if (VisualDebugger::IsEnabled()) {
+					if (const auto* navMeshForm = form->As<RE::NavMesh>()) {
+						VisualDebugger::FindingRecord rec{};
+						rec.kind = VisualDebugger::FindingKind::kBrokenNavmesh;
+						rec.navmeshFormId = a_formId;
+						rec.reason = safeReason;
+						PopulateCellMetadata(navMeshForm, rec);
+						if (rec.pluginName.empty()) {
+							rec.pluginName = safeWinning;
+						}
+						// If no earlier pre-neutralization snapshot was stored (e.g. runtime null BSNavmeshInfo),
+						// capture current resident geometry cleanly on the main thread.
+						rec.geometry = CaptureNavmeshGeometry(static_cast<const RE::BSNavmesh*>(navMeshForm));
+						VisualDebugger::RegisterBrokenNavmeshFinding(std::move(rec), a_isStartupPhase);
+					}
+				}
 			} else {
 				SKSE::log::warn(
 					"NavmeshInfoCrashFix: broken NavMesh 0x{:08X} could not be resolved in TESForm lookup table (transient or unloaded form, reason=\"{}\").",
@@ -769,7 +953,7 @@ namespace NavmeshInfoCrashFix::Hooks
 				std::string winningPlugin;
 				if (a_formId != 0) {
 					if (a_resolveLog) {
-						winningPlugin = ResolveAndLogBrokenNavmeshDetails(a_formId, a_reason);
+						winningPlugin = ResolveAndLogBrokenNavmeshDetails(a_formId, a_reason, false);
 					} else if (const auto* form = RE::TESForm::LookupByID(a_formId)) {
 						if (const auto* lastFile = form->GetFile(-1)) {
 							winningPlugin.assign(lastFile->GetFilename());
@@ -1118,7 +1302,7 @@ namespace NavmeshInfoCrashFix::Hooks
 									std::memcpy(std::addressof(t.triangleFlags), &clearedFlags, sizeof(clearedFlags));
 									t.triangles[a_edge] = NavmeshGuard::kNoNeighborTriangle;
 								},
-								[formId](const NavmeshGuard::RepairedPortalEdge& a_repaired, std::string_view a_reason) {
+								[a_navmesh, formId](const NavmeshGuard::RepairedPortalEdge& a_repaired, std::string_view a_reason) {
 									SKSE::log::warn(
 										"NavmeshInfoCrashFix: disconnected broken portal edge on lazily loaded NavMesh 0x{:08X} (tri={}, edge={}, extraInfo={}, targetNavMesh=0x{:08X}, targetTri={}, reason=\"{}\").",
 										formId,
@@ -1128,10 +1312,42 @@ namespace NavmeshInfoCrashFix::Hooks
 										a_repaired.targetMeshId,
 										a_repaired.targetTriangle,
 										a_reason);
+									if (!VisualDebugger::IsEnabled()) {
+										return;
+									}
+									const auto portalGeom = CapturePortalEdgeGeometry(a_navmesh, a_repaired.triangleIndex, a_repaired.edgeIndex);
+									if (const auto* tasks = SKSE::GetTaskInterface()) {
+										std::string reasonCopy(a_reason);
+										tasks->AddTask([formId, repaired = a_repaired, reasonCopy = std::move(reasonCopy), portalGeom]() mutable {
+											try {
+												VisualDebugger::FindingRecord rec{};
+												rec.kind = VisualDebugger::FindingKind::kBrokenPortal;
+												rec.navmeshFormId = formId;
+												rec.sourceTriangle = static_cast<std::uint16_t>(repaired.triangleIndex);
+												rec.portalEdgeIndex = repaired.edgeIndex;
+												rec.targetNavmeshId = repaired.targetMeshId;
+												rec.targetTriangle = repaired.targetTriangle;
+												rec.reason = std::move(reasonCopy);
+												rec.geometry = portalGeom;
+												if (const auto* f = RE::TESForm::LookupByID<RE::NavMesh>(formId)) {
+													PopulateCellMetadata(f, rec);
+												}
+												VisualDebugger::RegisterBrokenPortalFinding(std::move(rec), false);
+											} catch (...) {
+											}
+										});
+									}
 								});
 						}
 					}
 					return;
+				}
+
+				// Capture finite 3D bounds/triangle BEFORE neutralization strips indices and meshGrid.
+				if (VisualDebugger::IsEnabled()) {
+					VisualDebugger::RecordGeometrySnapshot(
+						formId,
+						CaptureNavmeshGeometry(a_navmesh, res.PreferredTriangleIndex().value_or((std::numeric_limits<std::size_t>::max)())));
 				}
 
 				// Neutralize corrupt grid immediately so even an OOM during formatting cannot leave it active.
@@ -1798,7 +2014,7 @@ namespace NavmeshInfoCrashFix::Hooks
 					}
 					std::string winningPlugin;
 					if (decision.shouldLog) {
-						winningPlugin = ResolveAndLogBrokenNavmeshDetails(a_formId, a_reason);
+						winningPlugin = ResolveAndLogBrokenNavmeshDetails(a_formId, a_reason, true);
 					}
 					if (!scanEnabled && notifyHud && decision.shouldNotifyHud) {
 						EnqueueStartupHudNotification(
@@ -1814,6 +2030,7 @@ namespace NavmeshInfoCrashFix::Hooks
 				}
 
 				if (!scanEnabled) {
+					VisualDebugger::OnStartupScanComplete(countedBrokenIds.size(), 0);
 					SKSE::log::info("NavmeshInfoCrashFix: proactive kDataLoaded startup scan disabled via INI ([StartupScan] bEnabled=false).");
 					return;
 				}
@@ -1896,6 +2113,12 @@ namespace NavmeshInfoCrashFix::Hooks
 							activeTriCounts.emplace(formId, triCount);
 						}
 						continue;
+					}
+
+					if (VisualDebugger::IsEnabled()) {
+						VisualDebugger::RecordGeometrySnapshot(
+							formId,
+							CaptureNavmeshGeometry(bsNavmesh, structRes.PreferredTriangleIndex().value_or((std::numeric_limits<std::size_t>::max)())));
 					}
 
 					std::string reason;
@@ -2016,6 +2239,19 @@ namespace NavmeshInfoCrashFix::Hooks
 								t.triangles[a_edge] = NavmeshGuard::kNoNeighborTriangle;
 							},
 							[&](const NavmeshGuard::RepairedPortalEdge& a_repaired, std::string_view a_reason) {
+								if (VisualDebugger::IsEnabled()) {
+									VisualDebugger::FindingRecord rec{};
+									rec.kind = VisualDebugger::FindingKind::kBrokenPortal;
+									rec.navmeshFormId = formId;
+									rec.sourceTriangle = static_cast<std::uint16_t>(a_repaired.triangleIndex);
+									rec.portalEdgeIndex = a_repaired.edgeIndex;
+									rec.targetNavmeshId = a_repaired.targetMeshId;
+									rec.targetTriangle = a_repaired.targetTriangle;
+									rec.reason = NavmeshGuard::SanitizeLogField(a_reason);
+									rec.geometry = CapturePortalEdgeGeometry(bsNavmesh, a_repaired.triangleIndex, a_repaired.edgeIndex);
+									PopulateCellMetadata(navMesh, rec);
+									VisualDebugger::RegisterBrokenPortalFinding(std::move(rec), true);
+								}
 								if (repairedPortalLogs < kMaxPortalRepairLogs) {
 									++repairedPortalLogs;
 									if (!lazySourcePlugin.has_value()) {
@@ -2051,6 +2287,8 @@ namespace NavmeshInfoCrashFix::Hooks
 					scannedCount,
 					brokenCount,
 					repairedPortalEdges);
+
+				VisualDebugger::OnStartupScanComplete(brokenCount, repairedPortalEdges);
 
 				if ((brokenCount > 0 || repairedPortalEdges > 0) && notifyHud) {
 					EnqueueStartupHudNotification(NavmeshGuard::FormatStartupScanHudSummary(brokenCount, repairedPortalEdges));
@@ -2293,11 +2531,17 @@ namespace NavmeshInfoCrashFix::Hooks
 			return;
 		}
 
+		if (a_msg->type == SKSE::MessagingInterface::kPostLoadGame) {
+			VisualDebugger::OnPostLoadGame();
+			return;
+		}
+
 		if (a_msg->type != SKSE::MessagingInterface::kDataLoaded) {
 			return;
 		}
 
 		g_dataLoaded.store(true, std::memory_order_release);
+		VisualDebugger::OnDataLoaded();
 
 		if (auto* ui = RE::UI::GetSingleton()) {
 			if (!g_uiSinkRegistered.exchange(true, std::memory_order_acq_rel)) {

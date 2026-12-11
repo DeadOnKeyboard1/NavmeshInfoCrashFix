@@ -6,7 +6,7 @@ endif()
 
 project(
 	NavmeshInfoCrashFix
-	VERSION 2.0.0
+	VERSION 2.1.0
 	LANGUAGES CXX
 )
 
@@ -58,10 +58,23 @@ add_commonlibsse_plugin(
 	USE_ADDRESS_LIBRARY
 	SOURCES
 		include/Hooks.h
+		include/Localization.h
 		include/NavmeshGuardLogic.h
 		include/PCH.h
+		include/VisualDebugger.h
+		include/VisualDebuggerLogic.h
 		src/Hooks.cpp
 		src/Plugin.cpp
+		src/VisualDebugger.cpp
+)
+
+find_package(imgui CONFIG REQUIRED)
+target_link_libraries(
+	"${PROJECT_NAME}"
+	PRIVATE
+		imgui::imgui
+		d3d11
+		dxgi
 )
 
 target_include_directories(
@@ -80,6 +93,7 @@ if(MSVC)
 		PRIVATE
 			/permissive-
 			/Zc:preprocessor
+			/utf-8
 			/EHsc
 			/W4
 			/WX
@@ -114,6 +128,8 @@ if(BUILD_MOD_TESTS)
 		NavmeshGuardTests
 		tests/NavmeshGuardTests.cpp
 		include/NavmeshGuardLogic.h
+		include/Localization.h
+		include/VisualDebuggerLogic.h
 	)
 	target_include_directories(
 		NavmeshGuardTests
@@ -123,7 +139,7 @@ if(BUILD_MOD_TESTS)
 	target_compile_features(NavmeshGuardTests PRIVATE cxx_std_23)
 	target_compile_definitions(NavmeshGuardTests PRIVATE NOMINMAX)
 	if(MSVC)
-		target_compile_options(NavmeshGuardTests PRIVATE /permissive- /Zc:preprocessor /EHsc /W4 /WX)
+		target_compile_options(NavmeshGuardTests PRIVATE /permissive- /Zc:preprocessor /utf-8 /EHsc /W4 /WX)
 	endif()
 	add_test(NAME NavmeshGuardTests COMMAND NavmeshGuardTests)
 endif()

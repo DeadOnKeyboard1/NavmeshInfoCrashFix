@@ -1181,6 +1181,22 @@ namespace NavmeshGuard
 			return defect == NavmeshDefectKind::kNone;
 		}
 
+		/**
+		 * Returns the offending source triangle index when `detailIndex` identifies a triangle
+		 * inside the navmesh (OOB vertex index, OOB edge link, or OOB neighbor triangle).
+		 */
+		[[nodiscard]] constexpr std::optional<std::size_t> PreferredTriangleIndex() const noexcept
+		{
+			switch (defect) {
+			case NavmeshDefectKind::kOutOfBoundsVertexIndex:
+			case NavmeshDefectKind::kOutOfBoundsEdgeLink:
+			case NavmeshDefectKind::kOutOfBoundsNeighborTriangle:
+				return static_cast<std::size_t>(detailIndex);
+			default:
+				return std::nullopt;
+			}
+		}
+
 		[[nodiscard]] constexpr std::string_view DefectLabel() const noexcept
 		{
 			switch (defect) {

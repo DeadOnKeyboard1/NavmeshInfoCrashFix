@@ -72,3 +72,7 @@ Statically Linked / Upstream Notices Required for Distribution:
    Repositories: https://github.com/microsoft/DirectXMath
                  https://github.com/microsoft/DirectXTK
    License: MIT License (Copyright (c) Microsoft Corporation)
+
+- **Dear ImGui** (`ocornut/imgui`)
+  - License: MIT License
+  - Used for the optional in-game `[VisualDebugger]` overlay and 3D navmesh/portal highlight rendering.
