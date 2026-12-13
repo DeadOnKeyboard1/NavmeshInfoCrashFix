@@ -184,6 +184,7 @@ namespace NavmeshInfoCrashFix::Localization
 		const char* listTitle;
 		const char* chkShow3DMarkers;
 		const char* chkShow3DLabels;
+		const char* chkShowBanner;
 		const char* chkBrokenNavmeshes;
 		const char* chkBrokenPortals;
 		const char* chkPromptOnFinding;
@@ -215,7 +216,7 @@ namespace NavmeshInfoCrashFix::Localization
 		static constexpr UiStrings kEnglish{
 			"NavmeshInfoCrashFix: %zu issue found | %s for Overlay",
 			"NavmeshInfoCrashFix: %zu issues found | %s for Overlay",
-			"NavmeshInfoCrashFix v2.1.0 - Visual Debugger",
+			"NavmeshInfoCrashFix v2.1.1 - Visual Debugger",
 			"Broken NavMesh / Portal Detected!",
 			"Broken NavMeshes / Portals Detected!",
 			"Cell:",
@@ -229,6 +230,7 @@ namespace NavmeshInfoCrashFix::Localization
 			"NavmeshInfoCrashFix - Visual Debugger",
 			"3D Markers",
 			"3D Labels",
+			"Status Banner",
 			"Broken NavMeshes",
 			"Broken Portals",
 			"Popup on Finding",
@@ -258,7 +260,7 @@ namespace NavmeshInfoCrashFix::Localization
 		static constexpr UiStrings kGerman{
 			"NavmeshInfoCrashFix: %zu Fehler gefunden | %s für Overlay-Menü",
 			"NavmeshInfoCrashFix: %zu Fehler gefunden | %s für Overlay-Menü",
-			"NavmeshInfoCrashFix v2.1.0 - Visual Debugger",
+			"NavmeshInfoCrashFix v2.1.1 - Visual Debugger",
 			"Defektes NavMesh / Portal gefunden!",
 			"Defekte NavMeshes / Portale gefunden!",
 			"Zelle:",
@@ -272,6 +274,7 @@ namespace NavmeshInfoCrashFix::Localization
 			"NavmeshInfoCrashFix - Visual Debugger",
 			"3D-Markierungen",
 			"3D-Labels",
+			"Status-Banner",
 			"Defekte NavMeshes",
 			"Kaputte Portale",
 			"Popup bei Fund",
@@ -301,7 +304,7 @@ namespace NavmeshInfoCrashFix::Localization
 		static constexpr UiStrings kFrench{
 			"NavmeshInfoCrashFix : %zu erreur détectée | %s pour le menu",
 			"NavmeshInfoCrashFix : %zu erreurs détectées | %s pour le menu",
-			"NavmeshInfoCrashFix v2.1.0 - Débogueur visuel",
+			"NavmeshInfoCrashFix v2.1.1 - Débogueur visuel",
 			"NavMesh / Portail défectueux détecté !",
 			"NavMeshes / Portails défectueux détectés !",
 			"Cellule :",
@@ -315,6 +318,7 @@ namespace NavmeshInfoCrashFix::Localization
 			"NavmeshInfoCrashFix - Débogueur visuel",
 			"Marqueurs 3D",
 			"Étiquettes 3D",
+			"Bannière d'état",
 			"NavMeshes cassés",
 			"Portails cassés",
 			"Fenêtre à la détection",
@@ -344,7 +348,7 @@ namespace NavmeshInfoCrashFix::Localization
 		static constexpr UiStrings kSpanish{
 			"NavmeshInfoCrashFix: %zu error detectado | %s para el menú",
 			"NavmeshInfoCrashFix: %zu errores detectados | %s para el menú",
-			"NavmeshInfoCrashFix v2.1.0 - Depurador visual",
+			"NavmeshInfoCrashFix v2.1.1 - Depurador visual",
 			"¡NavMesh / Portal defectuoso detectado!",
 			"¡NavMeshes / Portales defectuosos detectados!",
 			"Celda:",
@@ -358,6 +362,7 @@ namespace NavmeshInfoCrashFix::Localization
 			"NavmeshInfoCrashFix - Depurador visual",
 			"Marcadores 3D",
 			"Etiquetas 3D",
+			"Barra de estado",
 			"NavMeshes rotos",
 			"Portales rotos",
 			"Ventana al detectar",
@@ -387,7 +392,7 @@ namespace NavmeshInfoCrashFix::Localization
 		static constexpr UiStrings kItalian{
 			"NavmeshInfoCrashFix: %zu errore rilevato | %s per il menu",
 			"NavmeshInfoCrashFix: %zu errori rilevati | %s per il menu",
-			"NavmeshInfoCrashFix v2.1.0 - Debugger visivo",
+			"NavmeshInfoCrashFix v2.1.1 - Debugger visivo",
 			"NavMesh / Portale danneggiato rilevato!",
 			"NavMesh / Portali danneggiati rilevati!",
 			"Cella:",
@@ -401,6 +406,7 @@ namespace NavmeshInfoCrashFix::Localization
 			"NavmeshInfoCrashFix - Debugger visivo",
 			"Indicatori 3D",
 			"Etichette 3D",
+			"Banner di stato",
 			"NavMesh danneggiati",
 			"Portali danneggiati",
 			"Avviso al rilevamento",
@@ -430,7 +436,7 @@ namespace NavmeshInfoCrashFix::Localization
 		static constexpr UiStrings kRussian{
 			"NavmeshInfoCrashFix: найдена %zu ошибка | %s для меню",
 			"NavmeshInfoCrashFix: найдено %zu ошибок | %s для меню",
-			"NavmeshInfoCrashFix v2.1.0 - Визуальный отладчик",
+			"NavmeshInfoCrashFix v2.1.1 - Визуальный отладчик",
 			"Обнаружен повреждённый NavMesh / портал!",
 			"Обнаружены повреждённые NavMesh / порталы!",
 			"Ячейка:",
@@ -444,6 +450,7 @@ namespace NavmeshInfoCrashFix::Localization
 			"NavmeshInfoCrashFix - Визуальный отладчик",
 			"3D-маркеры",
 			"3D-подписи",
+			"Баннер статуса",
 			"Сломанные NavMesh",
 			"Сломанные порталы",
 			"Окно при находке",
@@ -473,7 +480,7 @@ namespace NavmeshInfoCrashFix::Localization
 		static constexpr UiStrings kPolish{
 			"NavmeshInfoCrashFix: wykryto %zu błąd | %s aby otworzyć menu",
 			"NavmeshInfoCrashFix: wykryto %zu błędów | %s aby otworzyć menu",
-			"NavmeshInfoCrashFix v2.1.0 - Debugger wizualny",
+			"NavmeshInfoCrashFix v2.1.1 - Debugger wizualny",
 			"Wykryto uszkodzony NavMesh / portal!",
 			"Wykryto uszkodzone NavMeshe / portale!",
 			"Komórka:",
@@ -487,6 +494,7 @@ namespace NavmeshInfoCrashFix::Localization
 			"NavmeshInfoCrashFix - Debugger wizualny",
 			"Znaczniki 3D",
 			"Etykiety 3D",
+			"Pasek statusu",
 			"Uszkodzone NavMeshe",
 			"Uszkodzone portale",
 			"Okno po wykryciu",
@@ -516,7 +524,7 @@ namespace NavmeshInfoCrashFix::Localization
 		static constexpr UiStrings kJapanese{
 			"NavmeshInfoCrashFix: %zu 件の不具合を検出 | %s でオーバーレイ表示",
 			"NavmeshInfoCrashFix: %zu 件の不具合を検出 | %s でオーバーレイ表示",
-			"NavmeshInfoCrashFix v2.1.0 - ビジュアルデバッガー",
+			"NavmeshInfoCrashFix v2.1.1 - ビジュアルデバッガー",
 			"破損した NavMesh / ポータルを検出しました！",
 			"破損した NavMesh / ポータルを検出しました！",
 			"セル:",
@@ -530,6 +538,7 @@ namespace NavmeshInfoCrashFix::Localization
 			"NavmeshInfoCrashFix - ビジュアルデバッガー",
 			"3D マーカー",
 			"3D ラベル",
+			"ステータス表示",
 			"破損 NavMesh",
 			"破損ポータル",
 			"検出時に確認表示",
@@ -559,7 +568,7 @@ namespace NavmeshInfoCrashFix::Localization
 		static constexpr UiStrings kChineseSimplified{
 			"NavmeshInfoCrashFix: 发现 %zu 处错误 | 按 %s 打开菜单",
 			"NavmeshInfoCrashFix: 发现 %zu 处错误 | 按 %s 打开菜单",
-			"NavmeshInfoCrashFix v2.1.0 - 可视化调试器",
+			"NavmeshInfoCrashFix v2.1.1 - 可视化调试器",
 			"检测到损坏的 NavMesh / 传送门！",
 			"检测到多处损坏的 NavMesh / 传送门！",
 			"区域:",
@@ -573,6 +582,7 @@ namespace NavmeshInfoCrashFix::Localization
 			"NavmeshInfoCrashFix - 可视化调试器",
 			"3D 标记",
 			"3D 标签",
+			"状态栏",
 			"损坏的 NavMesh",
 			"损坏的传送门",
 			"发现错误时弹窗",
@@ -602,7 +612,7 @@ namespace NavmeshInfoCrashFix::Localization
 		static constexpr UiStrings kChineseTraditional{
 			"NavmeshInfoCrashFix: 發現 %zu 處錯誤 | 按 %s 開啟選單",
 			"NavmeshInfoCrashFix: 發現 %zu 處錯誤 | 按 %s 開啟選單",
-			"NavmeshInfoCrashFix v2.1.0 - 視覺化除錯器",
+			"NavmeshInfoCrashFix v2.1.1 - 視覺化除錯器",
 			"偵測到損壞的 NavMesh / 傳送門！",
 			"偵測到多處損壞的 NavMesh / 傳送門！",
 			"區域:",
@@ -616,6 +626,7 @@ namespace NavmeshInfoCrashFix::Localization
 			"NavmeshInfoCrashFix - 視覺化除錯器",
 			"3D 標記",
 			"3D 標籤",
+			"狀態列",
 			"損壞的 NavMesh",
 			"損壞的傳送門",
 			"發現錯誤時彈窗",

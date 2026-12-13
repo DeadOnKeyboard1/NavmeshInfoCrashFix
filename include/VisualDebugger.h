@@ -37,6 +37,8 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 
 	void Configure(const VisualLogic::VisualDebuggerSettings& a_settings) noexcept;
 	[[nodiscard]] bool IsEnabled() noexcept;
+	void SetNativeUiHookActive(bool a_active) noexcept;
+	void OnRenderScreenspaceUi() noexcept;
 	void OnDataLoaded() noexcept;
 	void OnLoadTransition() noexcept;
 	void OnPostLoadGame() noexcept;

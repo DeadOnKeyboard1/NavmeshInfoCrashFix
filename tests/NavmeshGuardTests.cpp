@@ -1183,6 +1183,7 @@ namespace
 				 Language::kChineseTraditional }) {
 			const auto& s = GetStrings(lang);
 			REQUIRE(s.bannerSingle && s.bannerSingle[0] != '\0');
+			REQUIRE(s.chkShowBanner && s.chkShowBanner[0] != '\0');
 			REQUIRE(s.popupTitle && s.popupTitle[0] != '\0');
 			REQUIRE(s.btnYesTeleport && s.btnYesTeleport[0] != '\0');
 			REQUIRE(s.btnCancel && s.btnCancel[0] != '\0');
@@ -1199,6 +1200,8 @@ namespace
 		const auto def = ParseVisualDebuggerIni("");
 		REQUIRE(def.enabled);
 		REQUIRE(def.promptOnFinding);
+		REQUIRE(!def.promptOnRepairedPortals);
+		REQUIRE(def.showStatusBanner);
 		REQUIRE(def.show3DMarkers);
 		REQUIRE(def.show3DLabels);
 		REQUIRE(def.toggleKeyVk == 0x77u);
@@ -1209,12 +1212,16 @@ namespace
 			"\xEF\xBB\xBF[VisualDebugger]\r\n"
 			"bEnabled = false ; disable overlay\r\n"
 			"bPromptOnFinding = off\r\n"
+			"bPromptOnRepairedPortals = true\r\n"
+			"bShowStatusBanner = false\r\n"
 			"bShow3DMarkers = 1\r\n"
 			"bShow3DLabels = no\r\n"
 			"sToggleKey = Insert # custom key\r\n"
 			"sLanguage = German\r\n");
 		REQUIRE(!custom.enabled);
 		REQUIRE(!custom.promptOnFinding);
+		REQUIRE(custom.promptOnRepairedPortals);
+		REQUIRE(!custom.showStatusBanner);
 		REQUIRE(custom.show3DMarkers);
 		REQUIRE(!custom.show3DLabels);
 		REQUIRE(custom.toggleKeyVk == 0x2Du);
@@ -1568,6 +1575,34 @@ namespace
 		}
 		return true;
 	}
+
+	bool TestForegroundCursorVisibilityAndScale()
+	{
+		using namespace NavmeshInfoCrashFix::VisualLogic;
+
+		const ScreenRect listRect{ 300.0f, 200.0f, 1400.0f, 800.0f };
+		REQUIRE(IsPointInsideRect({ 500.0f, 400.0f }, listRect, 2.0f));
+		REQUIRE(IsPointInsideRect({ 299.0f, 200.0f }, listRect, 2.0f));
+		REQUIRE(!IsPointInsideRect({ 100.0f, 400.0f }, listRect, 2.0f));
+
+		// Interactive + over ImGui list with Skyrim Scaleform CursorMenu active (OS cursor hidden):
+		// must draw foreground cursor on top so pointer never disappears behind list.
+		REQUIRE(ShouldDrawForegroundCursor(true, true, true, false, { 500.0f, 400.0f }, 1920.0f, 1080.0f));
+		// Interactive + outside list while Skyrim CursorMenu IS open: let Skyrim's native pointer draw alone.
+		REQUIRE(!ShouldDrawForegroundCursor(true, false, true, false, { 50.0f, 50.0f }, 1920.0f, 1080.0f));
+		// Interactive + outside list when CursorMenu is closed: draw fallback foreground pointer everywhere.
+		REQUIRE(ShouldDrawForegroundCursor(true, false, false, false, { 50.0f, 50.0f }, 1920.0f, 1080.0f));
+		// Hardware OS cursor visible (e.g. SSE Display Tweaks OSCursor): never duplicate.
+		REQUIRE(!ShouldDrawForegroundCursor(true, true, true, true, { 500.0f, 400.0f }, 1920.0f, 1080.0f));
+		// Not interactive or invalid/NaN coords: never draw.
+		REQUIRE(!ShouldDrawForegroundCursor(false, true, false, false, { 500.0f, 400.0f }, 1920.0f, 1080.0f));
+		REQUIRE(!ShouldDrawForegroundCursor(true, true, false, false, { std::numeric_limits<float>::quiet_NaN(), 400.0f }, 1920.0f, 1080.0f));
+
+		REQUIRE(ComputeForegroundCursorScale(19.0f) >= 1.15f);
+		REQUIRE(ComputeForegroundCursorScale(32.0f) > ComputeForegroundCursorScale(19.0f));
+		REQUIRE(ComputeForegroundCursorScale(64.0f) <= 2.5f);
+		return true;
+	}
 }
 
 int main()
@@ -1599,9 +1634,10 @@ int main()
 	    !TestNearPlaneTriangleClipping() ||
 	    !TestInwardBoundsTeleportAndReturnLocalization() ||
 	    !TestLoadedGridClientScalingAndSysKeyTrigger() ||
-	    !TestWindingGuardBandCameraAndLabelStacking()) {
+	    !TestWindingGuardBandCameraAndLabelStacking() ||
+	    !TestForegroundCursorVisibilityAndScale()) {
 		return EXIT_FAILURE;
 	}
-	std::cout << "NavmeshGuardTests PASS (26/26 test groups passed)" << std::endl;
+	std::cout << "NavmeshGuardTests PASS (27/27 test groups passed)" << std::endl;
 	return EXIT_SUCCESS;
 }

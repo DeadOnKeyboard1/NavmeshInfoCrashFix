@@ -132,6 +132,7 @@ namespace NavmeshInfoCrashFix::Hooks
 		using PathingLocationCtorBFn = RE::BSPathingLocation*(RE::BSPathingLocation*, const RE::NiPoint3*, RE::BSNavmeshInfo*, std::uint16_t);
 		using ObstacleTaskLookupFn = void*(void*, RE::BSNavmeshInfo*);
 		using ObstacleTaskQueueFn = void(void*, void*, std::uint32_t);
+		using RenderScreenspaceUiFn = std::int64_t(std::int64_t);
 
 		std::atomic<GetNavmeshInfoFn*>                    g_getNavmeshInfo{ nullptr };
 		std::atomic<GetNavmeshInfoFn*>                    g_scrapBfsOrig{ nullptr };
@@ -146,6 +147,16 @@ namespace NavmeshInfoCrashFix::Hooks
 		std::atomic<PathingLocationCtorBFn*>              g_pathingCtorBOrig{ nullptr };
 		std::array<std::atomic<ObstacleTaskLookupFn*>, 9> g_obstacleTaskLookupOrigs{};
 		std::array<std::atomic<ObstacleTaskQueueFn*>, 9>  g_obstacleTaskQueueOrigs{};
+		std::array<std::atomic<RenderScreenspaceUiFn*>, 2> g_renderScreenspaceUiOrigs{};
+
+		template <std::size_t Index>
+		std::int64_t Hook_RenderScreenspaceUi(std::int64_t a_menuManager)
+		{
+			const auto         orig = g_renderScreenspaceUiOrigs[Index].load(std::memory_order_acquire);
+			const std::int64_t result = orig ? orig(a_menuManager) : 0;
+			VisualDebugger::OnRenderScreenspaceUi();
+			return result;
+		}
 
 		// Isolate read-mostly hot flags onto dedicated cache lines to eliminate false sharing across worker threads.
 		alignas(64) std::atomic<std::uint64_t>             g_sessionGeneration{ 1 };
@@ -229,12 +240,14 @@ namespace NavmeshInfoCrashFix::Hooks
 				g_repairBrokenPortals.store(settings.repairBrokenPortals, std::memory_order_release);
 				VisualDebugger::Configure(visSettings);
 				SKSE::log::info(
-					"NavmeshInfoCrashFix: loaded INI configuration ([StartupScan] bEnabled={}, bRepairBrokenPortals={}, bNotifyHud={} | [VisualDebugger] bEnabled={}, bPromptOnFinding={}, bShow3DMarkers={}, sToggleKey={}, sLanguage={}).",
+					"NavmeshInfoCrashFix: loaded INI configuration ([StartupScan] bEnabled={}, bRepairBrokenPortals={}, bNotifyHud={} | [VisualDebugger] bEnabled={}, bPromptOnFinding={}, bPromptOnRepairedPortals={}, bShowStatusBanner={}, bShow3DMarkers={}, sToggleKey={}, sLanguage={}).",
 					settings.enabled ? "true" : "false",
 					settings.repairBrokenPortals ? "true" : "false",
 					settings.notifyHud ? "true" : "false",
 					visSettings.enabled ? "true" : "false",
 					visSettings.promptOnFinding ? "true" : "false",
+					visSettings.promptOnRepairedPortals ? "true" : "false",
+					visSettings.showStatusBanner ? "true" : "false",
 					visSettings.show3DMarkers ? "true" : "false",
 					visSettings.toggleKeyName,
 					visSettings.languageSetting);
@@ -2468,16 +2481,39 @@ namespace NavmeshInfoCrashFix::Hooks
 			obstacleTaskQueueHooks[i] = *queuePrep;
 		}
 
-		// Worst-case 14-byte relay per distinct 5-byte hook callback (33 hooks * 14 = 462 bytes).
-		constexpr std::size_t kMaxTrampolineBytes = 33 * 14;
-		auto&                  trampoline = SKSE::GetTrampoline();
-		if (trampoline.free_size() < kMaxTrampolineBytes) {
+		// Worst-case 14-byte relay per distinct 5-byte hook callback (33 core hooks + optional 2 UI hooks).
+		std::optional<PreparedPatchTarget> uiDrawHook0;
+		std::optional<PreparedPatchTarget> uiDrawHook1;
+		if (VisualDebugger::IsEnabled()) {
+			constexpr REL::VariantID kRenderScreenspaceUiId{ 79947, 82084, 0 };
+			const auto               renderUiAddr = REL::Relocation<std::uintptr_t>{ kRenderScreenspaceUiId }.address();
+			if (renderUiAddr) {
+				constexpr CallerPatchSpec kMainDrawUiSpec{
+					REL::VariantID{ 35556, 36555, 0 }, 0x3AB, 0x371, 0x371, "MainDrawScreenspaceUI"
+				};
+				constexpr CallerPatchSpec kPausedDrawUiSpec{
+					REL::VariantID{ 38085, 39039, 0 }, 0x19A, 0x19A, 0x1A0, "PausedDrawScreenspaceUI"
+				};
+				uiDrawHook0 = PrepareCallerSite(kMainDrawUiSpec, renderUiAddr, 0x200, 0x300, "UI render call");
+				uiDrawHook1 = PrepareCallerSite(kPausedDrawUiSpec, renderUiAddr, 0x100, 0x200, "paused UI render call");
+			}
+			if (!uiDrawHook0 || !uiDrawHook1) {
+				SKSE::log::warn("NavmeshInfoCrashFix: native MenuManager::Render UI hooks unavailable on this runtime; Visual Debugger will use DXGI::Present fallback.");
+			}
+		}
+
+		const bool        installUiHooks = uiDrawHook0.has_value() && uiDrawHook1.has_value();
+		const std::size_t coreTrampolineBytes = 33 * 14;
+		const std::size_t requiredTrampolineBytes = coreTrampolineBytes + (installUiHooks ? 2 * 14 : 0);
+		auto&             trampoline = SKSE::GetTrampoline();
+		if (trampoline.free_size() < coreTrampolineBytes) {
 			SKSE::log::error(
 				"NavmeshInfoCrashFix: insufficient SKSE trampoline space (free={} < required={}); aborting without patching.",
 				trampoline.free_size(),
-				kMaxTrampolineBytes);
+				coreTrampolineBytes);
 			return false;
 		}
+		const bool commitUiHooks = installUiHooks && (trampoline.free_size() >= requiredTrampolineBytes);
 
 		g_getNavmeshInfo.store(reinterpret_cast<GetNavmeshInfoFn*>(getInfoAddr), std::memory_order_release);
 		CommitPatchHook(*scrapBfs, PatchKind::kCall, g_scrapBfsOrig, &SafeGetNavmeshInfo_Bfs<&g_scrapBfsOrig>, "BFS null-info guard");
@@ -2515,6 +2551,13 @@ namespace NavmeshInfoCrashFix::Hooks
 			obstacleTaskLookupHooks,
 			obstacleTaskQueueHooks,
 			std::make_index_sequence<kObstacleTaskCallers.size()>{});
+		if (commitUiHooks) {
+			CommitPatchHook(*uiDrawHook0, PatchKind::kCall, g_renderScreenspaceUiOrigs[0], &Hook_RenderScreenspaceUi<0>, "UI render hook (gameplay)");
+			CommitPatchHook(*uiDrawHook1, PatchKind::kCall, g_renderScreenspaceUiOrigs[1], &Hook_RenderScreenspaceUi<1>, "UI render hook (menu)");
+			VisualDebugger::SetNativeUiHookActive(true);
+		} else {
+			VisualDebugger::SetNativeUiHookActive(false);
+		}
 		g_hooksInstalled.store(true, std::memory_order_release);
 		return true;
 	}

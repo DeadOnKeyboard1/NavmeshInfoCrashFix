@@ -45,6 +45,8 @@ namespace NavmeshInfoCrashFix::VisualLogic
 	{
 		bool          enabled{ true };
 		bool          promptOnFinding{ true };
+		bool          promptOnRepairedPortals{ false };
+		bool          showStatusBanner{ true };
 		bool          show3DMarkers{ true };
 		bool          show3DLabels{ true };
 		std::uint32_t toggleKeyVk{ kDefaultToggleVk };
@@ -178,6 +180,14 @@ namespace NavmeshInfoCrashFix::VisualLogic
 			} else if (NavmeshGuard::ini_detail::EqualsIgnoreCaseAscii(key, "bPromptOnFinding")) {
 				if (const auto b = NavmeshGuard::ParseIniBool(val)) {
 					settings.promptOnFinding = *b;
+				}
+			} else if (NavmeshGuard::ini_detail::EqualsIgnoreCaseAscii(key, "bPromptOnRepairedPortals")) {
+				if (const auto b = NavmeshGuard::ParseIniBool(val)) {
+					settings.promptOnRepairedPortals = *b;
+				}
+			} else if (NavmeshGuard::ini_detail::EqualsIgnoreCaseAscii(key, "bShowStatusBanner")) {
+				if (const auto b = NavmeshGuard::ParseIniBool(val)) {
+					settings.showStatusBanner = *b;
 				}
 			} else if (NavmeshGuard::ini_detail::EqualsIgnoreCaseAscii(key, "bShow3DMarkers")) {
 				if (const auto b = NavmeshGuard::ParseIniBool(val)) {
@@ -901,5 +911,55 @@ namespace NavmeshInfoCrashFix::VisualLogic
 			}
 		}
 		return cur;
+	}
+
+	/**
+	 * Returns true if screen point a_pt falls inside a_rect expanded by a_pad pixels.
+	 */
+	[[nodiscard]] constexpr bool IsPointInsideRect(
+		const Vec2f&      a_pt,
+		const ScreenRect& a_rect,
+		float             a_pad = 0.0f) noexcept
+	{
+		return a_pt.x >= (a_rect.minX - a_pad) &&
+		       a_pt.x <= (a_rect.maxX + a_pad) &&
+		       a_pt.y >= (a_rect.minY - a_pad) &&
+		       a_pt.y <= (a_rect.maxY + a_pad);
+	}
+
+	/**
+	 * Determines whether Visual Debugger should draw its own foreground cursor over the ImGui frame.
+	 * Skyrim's native Scaleform CursorMenu renders before MenuManager::Render returns (and before Present),
+	 * so any interactive ImGui window/popup drawn afterward would hide it unless a foreground cursor is drawn.
+	 */
+	[[nodiscard]] inline bool ShouldDrawForegroundCursor(
+		bool         a_interactiveNow,
+		bool         a_overInteractiveUi,
+		bool         a_skyrimCursorOpen,
+		bool         a_osHardwareCursorVisible,
+		const Vec2f& a_mousePos,
+		float        a_screenW,
+		float        a_screenH) noexcept
+	{
+		if (!a_interactiveNow || a_osHardwareCursorVisible) {
+			return false;
+		}
+		if (!std::isfinite(a_mousePos.x) || !std::isfinite(a_mousePos.y) ||
+		    a_screenW <= 1.0f || a_screenH <= 1.0f) {
+			return false;
+		}
+		if (a_mousePos.x < -1.0f || a_mousePos.x > a_screenW + 1.0f ||
+		    a_mousePos.y < -1.0f || a_mousePos.y > a_screenH + 1.0f) {
+			return false;
+		}
+		return a_overInteractiveUi || !a_skyrimCursorOpen;
+	}
+
+	/**
+	 * Computes crisp scale factor for the foreground pointer based on the active scaled UI font height.
+	 */
+	[[nodiscard]] constexpr float ComputeForegroundCursorScale(float a_fontSizePx) noexcept
+	{
+		return std::clamp(a_fontSizePx / 16.0f, 1.15f, 2.5f);
 	}
 }

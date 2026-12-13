@@ -3,8 +3,8 @@ setlocal EnableExtensions EnableDelayedExpansion
 
 REM ============================================================================
 REM  NavmeshInfoCrashFix - Full Release Build, Test & Packaging Script
-REM  Configured for toolchain:
-REM    C:\Users\DeadOnKeyboard\Desktop\Skyrim fixes\_toolchain
+REM  Discovers _toolchain dynamically via SKSE_TOOLCHAIN_ROOT / TOOLCHAIN_ROOT /
+REM  relative ..\_toolchain / %USERPROFILE%\Desktop\Skyrim fixes\_toolchain:
 REM      - CMake:           cmake-3.31.8\cmake-3.31.8-windows-x86_64\bin
 REM      - Ninja:           ninja-1.12.1 (fallback: ninja)
 REM      - CommonLibSSE-NG: CommonLibSSE-NG-v19.0.0
@@ -109,21 +109,29 @@ goto :parse_args
 
 :args_done
 set "PF86=%ProgramFiles(x86)%"
-set "DEFAULT_TOOLCHAIN=C:\Users\DeadOnKeyboard\Desktop\Skyrim fixes\_toolchain"
 set "BUILD_DIR=%CD%\build\relwithdebinfo"
 set "DIST_DIR=%CD%\dist"
 set "STAGE_DIR=%DIST_DIR%\NavmeshInfoCrashFix"
 set "FAILED_STEP=init"
+if not exist "%BUILD_DIR%\tmp" mkdir "%BUILD_DIR%\tmp" >nul 2>&1
+set "TMP=%BUILD_DIR%\tmp"
+set "TEMP=%BUILD_DIR%\tmp"
 
-REM Determine _toolchain root (ENV override -> fixed path -> relative fallback)
+REM Determine _toolchain root (ENV override -> relative discovery -> USERPROFILE fallback)
+if not defined TOOLCHAIN_ROOT if defined SKSE_TOOLCHAIN_ROOT set "TOOLCHAIN_ROOT=%SKSE_TOOLCHAIN_ROOT%"
 if defined TOOLCHAIN_ROOT (
     if not exist "!TOOLCHAIN_ROOT!" set "TOOLCHAIN_ROOT="
 )
-if not defined TOOLCHAIN_ROOT if exist "!DEFAULT_TOOLCHAIN!" set "TOOLCHAIN_ROOT=!DEFAULT_TOOLCHAIN!"
 if not defined TOOLCHAIN_ROOT if exist "!CD!\..\_toolchain" (
     for %%I in ("!CD!\..\_toolchain") do set "TOOLCHAIN_ROOT=%%~fI"
 )
+if not defined TOOLCHAIN_ROOT if exist "!CD!\..\..\_toolchain" (
+    for %%I in ("!CD!\..\..\_toolchain") do set "TOOLCHAIN_ROOT=%%~fI"
+)
 if not defined TOOLCHAIN_ROOT if exist "!CD!\_toolchain" set "TOOLCHAIN_ROOT=!CD!\_toolchain"
+if not defined TOOLCHAIN_ROOT if defined USERPROFILE if exist "!USERPROFILE!\Desktop\Skyrim fixes\_toolchain" (
+    set "TOOLCHAIN_ROOT=!USERPROFILE!\Desktop\Skyrim fixes\_toolchain"
+)
 
 echo ============================================================================
 echo  NavmeshInfoCrashFix - Automated Flat-Rim x64 Build ^& Package
@@ -283,10 +291,14 @@ if defined VCPKG_DEFAULT_BINARY_CACHE echo       vcpkg bincache:  !VCPKG_DEFAULT
 echo       CommonLibSSE-NG: !COMMONLIB_DIR!
 
 REM ----------------------------------------------------------------------------
-REM  3. Optional clean & CMake configure
+REM  3. Optional/stale clean & CMake configure
 REM ----------------------------------------------------------------------------
 set "FAILED_STEP=3_cmake_configure"
 echo.
+if "!DO_CLEAN!"=="0" if exist "!BUILD_DIR!\CMakeCache.txt" (
+    powershell -NoProfile -Command "$c = Get-Content -LiteralPath '!BUILD_DIR!\CMakeCache.txt' -Raw; if ($c -match 'CMAKE_HOME_DIRECTORY:INTERNAL=(.+)') { $cached = [IO.Path]::GetFullPath($Matches[1].Trim()); $curr = [IO.Path]::GetFullPath('!CD!'); if (-not [string]::Equals($cached, $curr, [StringComparison]::OrdinalIgnoreCase)) { Write-Host ('[3/6] Detected relocated workspace cache (' + $cached + '); forcing clean reconfigure.'); exit 2 } }"
+    if "!ERRORLEVEL!"=="2" set "DO_CLEAN=1"
+)
 if "!DO_CLEAN!"=="1" if exist "!BUILD_DIR!" (
     echo [3/6] Cleaning existing build directory: !BUILD_DIR!
     rmdir /s /q "!BUILD_DIR!"
@@ -348,7 +360,11 @@ if exist "!STAGE_DIR!" rmdir /s /q "!STAGE_DIR!"
 mkdir "!STAGE_DIR!\SKSE\Plugins" || goto :fail
 
 copy /y "!BUILD_DIR!\NavmeshInfoCrashFix.dll" "!STAGE_DIR!\SKSE\Plugins\" >nul || goto :fail
-if exist "!BUILD_DIR!\NavmeshInfoCrashFix.pdb" copy /y "!BUILD_DIR!\NavmeshInfoCrashFix.pdb" "!STAGE_DIR!\SKSE\Plugins\" >nul
+if exist "!BUILD_DIR!\NavmeshInfoCrashFix.pdb" (
+    if not exist "!DIST_DIR!\symbols" mkdir "!DIST_DIR!\symbols" >nul 2>&1
+    copy /y "!BUILD_DIR!\NavmeshInfoCrashFix.pdb" "!DIST_DIR!\symbols\NavmeshInfoCrashFix.pdb" >nul 2>&1
+    copy /y "!BUILD_DIR!\NavmeshInfoCrashFix.pdb" "!STAGE_DIR!\SKSE\Plugins\" >nul || goto :fail
+)
 
 if exist "!BUILD_DIR!\NavmeshInfoCrashFix.ini" (
     copy /y "!BUILD_DIR!\NavmeshInfoCrashFix.ini" "!STAGE_DIR!\SKSE\Plugins\" >nul
@@ -361,6 +377,48 @@ if exist "!CD!\EXCEPTIONS.md" copy /y "!CD!\EXCEPTIONS.md" "!STAGE_DIR!\" >nul
 if exist "!CD!\NOTICE"        copy /y "!CD!\NOTICE"        "!STAGE_DIR!\" >nul
 if exist "!CD!\README.md"     copy /y "!CD!\README.md"     "!STAGE_DIR!\" >nul
 
+REM Privacy gate: ensure DLL is clean; if full PDB contains prebuilt dependency user-home paths,
+REM generate a stripped distribution PDB via pdbcopy -p and run strict privacy verification.
+set "PRIVACY_SCRIPT="
+if defined TOOLCHAIN_ROOT if exist "!TOOLCHAIN_ROOT!\SKSEBuildStandard\validation\Test-ReleasePrivacy.ps1" (
+    set "PRIVACY_SCRIPT=!TOOLCHAIN_ROOT!\SKSEBuildStandard\validation\Test-ReleasePrivacy.ps1"
+)
+set "PDBCOPY_EXE="
+if defined TOOLCHAIN_ROOT if exist "!TOOLCHAIN_ROOT!\pdbcopy\pdbcopy.exe" (
+    set "PDBCOPY_EXE=!TOOLCHAIN_ROOT!\pdbcopy\pdbcopy.exe"
+)
+if not defined PDBCOPY_EXE if exist "!PF86!\Windows Kits\10\Debuggers\x64\pdbcopy.exe" (
+    set "PDBCOPY_EXE=!PF86!\Windows Kits\10\Debuggers\x64\pdbcopy.exe"
+)
+if not defined PDBCOPY_EXE (
+    for /f "delims=" %%P in ('where pdbcopy.exe 2^>nul') do if not defined PDBCOPY_EXE set "PDBCOPY_EXE=%%P"
+)
+
+if not exist "!STAGE_DIR!\SKSE\Plugins\NavmeshInfoCrashFix.pdb" goto :after_pdb_privacy
+set "PDB_HAS_LEAK=0"
+if defined PRIVACY_SCRIPT (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "!PRIVACY_SCRIPT!" -Path "!STAGE_DIR!\SKSE\Plugins\NavmeshInfoCrashFix.pdb" >nul 2>&1
+    if errorlevel 1 set "PDB_HAS_LEAK=1"
+) else (
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$b=[IO.File]::ReadAllBytes($env:STAGE_DIR + '\SKSE\Plugins\NavmeshInfoCrashFix.pdb'); $p='(?i)([A-Z]:[\\/]Users[\\/][^\\/\x00\r\n]+[\\/]|/Users/[^/\x00\r\n]+/|/home/[^/\x00\r\n]+/)'; if ([regex]::IsMatch([Text.Encoding]::ASCII.GetString($b), $p) -or [regex]::IsMatch([Text.Encoding]::Unicode.GetString($b), $p)) { exit 1 }" >nul 2>&1
+    if errorlevel 1 set "PDB_HAS_LEAK=1"
+)
+if "!PDB_HAS_LEAK!"=="1" (
+    if not defined PDBCOPY_EXE (
+        echo [ERROR] Staged PDB contains private user paths and pdbcopy.exe was not found.
+        goto :fail
+    )
+    echo [6/6] Full PDB contains third-party dependency user paths; creating privacy-clean distribution PDB via pdbcopy...
+    set "TMP_CLEAN_PDB=!STAGE_DIR!\SKSE\Plugins\NavmeshInfoCrashFix.clean.pdb"
+    "!PDBCOPY_EXE!" "!STAGE_DIR!\SKSE\Plugins\NavmeshInfoCrashFix.pdb" "!TMP_CLEAN_PDB!" -p >nul
+    if errorlevel 1 (
+        echo [ERROR] pdbcopy failed while creating privacy-clean PDB.
+        goto :fail
+    )
+    move /y "!TMP_CLEAN_PDB!" "!STAGE_DIR!\SKSE\Plugins\NavmeshInfoCrashFix.pdb" >nul || goto :fail
+)
+:after_pdb_privacy
+
 set "ZIP_PATH=!DIST_DIR!\NavmeshInfoCrashFix-v!MOD_VERSION!.zip"
 if exist "!ZIP_PATH!" del /f /q "!ZIP_PATH!"
 
@@ -368,6 +426,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "Compress-Archive -Path (
 if errorlevel 1 (
     echo [ERROR] Failed to create release ZIP archive.
     goto :fail
+)
+
+if defined PRIVACY_SCRIPT (
+    echo [6/6] Validating release archive privacy with Test-ReleasePrivacy.ps1...
+    powershell -NoProfile -ExecutionPolicy Bypass -File "!PRIVACY_SCRIPT!" -Path "!ZIP_PATH!"
+    if errorlevel 1 (
+        del /f /q "!ZIP_PATH!" >nul 2>&1
+        echo [ERROR] Privacy validation failed on generated release archive.
+        goto :fail
+    )
+) else (
+    echo [6/6] Validating staged release files for private user-home paths...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$p='(?i)([A-Z]:[\\/]Users[\\/][^\\/\x00\r\n]+[\\/]|/Users/[^/\x00\r\n]+/|/home/[^/\x00\r\n]+/)'; foreach ($f in Get-ChildItem -LiteralPath $env:STAGE_DIR -Recurse -File) { $b=[IO.File]::ReadAllBytes($f.FullName); if ([regex]::IsMatch([Text.Encoding]::ASCII.GetString($b), $p) -or [regex]::IsMatch([Text.Encoding]::Unicode.GetString($b), $p)) { Write-Error ('Privacy leak in ' + $f.Name); exit 1 } }"
+    if errorlevel 1 (
+        del /f /q "!ZIP_PATH!" >nul 2>&1
+        echo [ERROR] Privacy validation failed on staged files.
+        goto :fail
+    )
 )
 
 echo.

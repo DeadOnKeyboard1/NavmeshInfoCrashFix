@@ -249,11 +249,17 @@ if not defined ASSET_ZIP (
     )
 )
 
-if defined ASSET_ZIP (
-    call :log "      Release Asset: !ASSET_ZIP!"
-) else (
+if not defined ASSET_ZIP (
     call :log "      WARNUNG: Kein Release-ZIP in dist\ oder build\relwithdebinfo\ gefunden (erstelle Release ohne ZIP-Asset)."
+    goto :after_asset_check
 )
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$tmp = Join-Path ([IO.Path]::GetTempPath()) ('nicf-privacy-' + [Guid]::NewGuid().ToString('N')); try { Expand-Archive -LiteralPath $env:ASSET_ZIP -DestinationPath $tmp -Force; $p='(?i)([A-Z]:[\\/]Users[\\/][^\\/\x00\r\n]+[\\/]|/Users/[^/\x00\r\n]+/|/home/[^/\x00\r\n]+/)'; foreach ($f in Get-ChildItem -LiteralPath $tmp -Recurse -File) { $b=[IO.File]::ReadAllBytes($f.FullName); if ([regex]::IsMatch([Text.Encoding]::ASCII.GetString($b), $p) -or [regex]::IsMatch([Text.Encoding]::Unicode.GetString($b), $p)) { Write-Error ('Privacy check failed on ' + $f.Name); exit 1 } } } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force } }"
+if errorlevel 1 (
+    call :fail "5_privacy" "Release ZIP enthaelt private Benutzerpfade und darf nicht hochgeladen werden."
+    goto :done_fail
+)
+call :log "      Release Asset: !ASSET_ZIP!"
+:after_asset_check
 
 :: Create/update annotated tag on current HEAD and force-push tag to origin
 call :log "[6/6] Syncing tag %TAG% and publishing GitHub Release..."

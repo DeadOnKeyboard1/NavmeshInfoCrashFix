@@ -1,22 +1,34 @@
 #!/usr/bin/env python3
 """
 Generates NavmeshInfoCrashFix_TestRoom.esp:
-A standalone Skyrim SE/AE plugin containing a coc-only interior test chamber
-(NavmeshCrashTestRoom) and an isolated custom exterior worldspace cell
-(NavmeshCrashTestExt) unreachable from Tamriel, covering every static/engine-loadable
-broken navmesh & portal scenario detected and repaired by NavmeshInfoCrashFix:
-  - Null BSNavmeshInfo* across BFS, Collection, Obstacle (Chest & AnimDoor), Interior & Exterior
-  - Structural NVNM corruptions with valid BSNavmeshInfo*:
+A standalone Skyrim SE/AE plugin containing two coc-only interior test chambers
+(NavmeshCrashTestRoom and NavmeshCrashTestSubCell) and an isolated custom exterior
+worldspace cell (NavmeshCrashTestExt) unreachable from Tamriel, covering every
+ESP-constructible broken navmesh, runtime null-info hook, and cross-mesh portal
+scenario detected, quarantined, and repaired by NavmeshInfoCrashFix:
+  - Null BSNavmeshInfo* across BFS, Collection, Obstacle (Chest & AnimDoor),
+    Interior, Sub-Cell, and Exterior
+  - 12 ESP-constructible structural NVNM defect variants with valid BSNavmeshInfo*:
+      * Too few vertices (<3) (kTooFewVertices)
+      * Empty triangle list (kEmptyTriangles)
+      * Non-finite NaN & extreme >1e14 vertex coordinate (kInvalidVertexCoordinate)
       * Out-of-bounds vertex index (kOutOfBoundsVertexIndex)
       * Out-of-bounds neighbor triangle (kOutOfBoundsNeighborTriangle)
       * Out-of-bounds linked edge info (kOutOfBoundsEdgeLink)
+      * Out-of-bounds door portal triangle (kOutOfBoundsDoorTriangle)
       * Out-of-bounds cover triangle (kOutOfBoundsCoverTriangle)
+      * Missing meshGrid for non-empty triangles (kMissingMeshGrid)
       * Invalid meshGrid bounds (kInvalidGridBounds)
       * Invalid meshGrid section length (kInvalidGridSectionLength)
       * Out-of-bounds meshGrid triangle (kOutOfBoundsGridTriangle)
-  - Surgical cross-mesh portal repair (bRepairBrokenPortals):
-      * Healthy host NavMesh with 1 valid portal + 1 OOB target triangle portal +
-        1 portal targeting a quarantined NavMesh (only the 2 broken edges are disconnected).
+    (Note: kTooManyTriangles >65535, kExcessiveGridSize >4096, kMeshGridCellCountMismatch,
+     and runtime closedDoors kOutOfBoundsClosedDoorTriangle are pre-hook OOM/in-memory-only
+     variants verified via C++ unit tests rather than static ESP bloat/CTD.)
+  - Full surgical cross-mesh portal repair matrix (bRepairBrokenPortals) across
+    both EDGE_EXTRA_INFO_TYPE::kPortal (0) and kEnableDisablePortal (3), spanning
+    all 5 defect classifications (null target FormID, deleted target NAVM,
+    non-NavMesh target FormID, OOB target triangle, quarantined target NavMesh)
+    while preserving valid kPortal controls as well as kLedgeUp (1) / kLedgeDown (2).
 
 All vanilla references are read-only Skyrim.esm FormIDs (0x00xxxxxx).
 Zero vanilla records are modified or overridden.
@@ -137,24 +149,33 @@ def build_nvnm(
     trigger_null_info: bool = False,
     defect: str | None = None,
     extra_edges: list[tuple[int, int, int]] | None = None,
+    door_portals: list[tuple[int, int]] | None = None,
     tri0_override: tuple[int, int, int, int, int, int, int, int] | None = None,
     tri1_override: tuple[int, int, int, int, int, int, int, int] | None = None,
 ) -> list[bytes]:
     """
-    Build a 2-triangle quad BSNavmesh (NVNM v12).
+    Build a BSNavmesh (NVNM v12).
     Supports:
       - trigger_null_info: appends an unreferenced vertex at z=1.0e15f so NavMeshInfoMap
         destroys BSNavmeshInfo (unk110 == nullptr).
       - defect: injects a specific structural NVNM corruption while keeping BSNavmeshInfo valid:
+          * "too_few_verts"    -> kTooFewVertices (<3 vertices, 0 tris, gridSize=0)
+          * "empty_tris"       -> kEmptyTriangles (4 vertices, 0 tris, gridSize=0)
+          * "invalid_coord"    -> kInvalidVertexCoordinate (NaN on vertex 3)
+          * "extreme_coord"    -> kInvalidVertexCoordinate (z=2.0e14f > 1e14 on vertex 3)
           * "oob_vertex"       -> kOutOfBoundsVertexIndex
           * "oob_neighbor"     -> kOutOfBoundsNeighborTriangle
           * "oob_edge_link"    -> kOutOfBoundsEdgeLink
+          * "oob_door_tri"     -> kOutOfBoundsDoorTriangle (doorPortals=[99, 0])
           * "oob_cover"        -> kOutOfBoundsCoverTriangle
+          * "missing_grid"     -> kMissingMeshGrid (2 tris, gridSize=0)
           * "invalid_bounds"   -> kInvalidGridBounds
           * "invalid_section"  -> kInvalidGridSectionLength
           * "oob_grid_tri"     -> kOutOfBoundsGridTriangle
       - extra_edges: list of (type_u32, otherMeshID_u32, targetTriangle_u16) serialized as 10-byte
         NVNM edge-extra-info entries.
+      - door_portals: list of (owningTriangleIndex_u16, doorMagicOrZero_u32) entries. When magic==0,
+        SkyrimSE 91278 -> 0x1411eb148 reads 6 bytes (<HI) and safely stores nullptr.
     """
     cx = 0.5 * (min_x + max_x)
     cy = 0.5 * (min_y + max_y)
@@ -172,23 +193,57 @@ def build_nvnm(
     # Flag 0x0800 matches Skyrim.esm walkable ground triangles
     t0 = tri0_override or (0, 1, 2, -1, -1, 1, 0x0800, 0x0000)
     t1 = tri1_override or (2, 3, 0, -1, -1, 0, 0x0800, 0x0000)
+    tris: list[tuple[int, int, int, int, int, int, int, int]] = [t0, t1]
 
+    doors: list[tuple[int, int]] = list(door_portals or [])
     cover_tris: list[int] = []
+    grid_div = 1
     col_len = max_x - min_x
     row_len = max_y - min_y
     b_min = (min_x, min_y, z - 16.0)
     b_max = (max_x, max_y, z + 32.0)
-    grid_tris = [0, 1]
+    grid_tris: list[int] = [0, 1]
 
-    if defect == "oob_vertex":
-        t0 = (0, 1, 99, -1, -1, 1, 0x0800, 0x0000)
+    if defect == "too_few_verts":
+        vertices = [
+            (min_x, min_y, z),
+            (max_x, max_y, z),
+        ]
+        tris = []
+        grid_div = 0
+        grid_tris = []
+    elif defect == "empty_tris":
+        tris = []
+        grid_div = 0
+        grid_tris = []
+    elif defect == "invalid_coord":
+        # Non-finite NaN vertex 3 while tri0/tri1 stay on finite verts 0..2 for VisualDebugger 3D box/label
+        vertices[3] = (min_x, max_y, float("nan"))
+        tris = [
+            (0, 1, 2, -1, -1, -1, 0x0800, 0x0000),
+            (0, 1, 2, -1, -1, -1, 0x0800, 0x0000),
+        ]
+    elif defect == "extreme_coord":
+        # Extreme finite coordinate (> kMaxNavmeshCoordinateMagnitude = 1.0e14f)
+        vertices[3] = (min_x, max_y, 2.0e14)
+        tris = [
+            (0, 1, 2, -1, -1, -1, 0x0800, 0x0000),
+            (0, 1, 2, -1, -1, -1, 0x0800, 0x0000),
+        ]
+    elif defect == "oob_vertex":
+        tris[0] = (0, 1, 99, -1, -1, 1, 0x0800, 0x0000)
     elif defect == "oob_neighbor":
-        t0 = (0, 1, 2, 42, -1, 1, 0x0800, 0x0000)
+        tris[0] = (0, 1, 2, 42, -1, 1, 0x0800, 0x0000)
     elif defect == "oob_edge_link":
         # kEdge0_Link (0x0001) set, edge 0 index = 5 with extraEdgeInfo count = 0
-        t0 = (0, 1, 2, 5, -1, 1, 0x0801, 0x0000)
+        tris[0] = (0, 1, 2, 5, -1, 1, 0x0801, 0x0000)
+    elif defect == "oob_door_tri":
+        doors.append((99, 0))
     elif defect == "oob_cover":
         cover_tris = [99]
+    elif defect == "missing_grid":
+        grid_div = 0
+        grid_tris = []
     elif defect == "invalid_bounds":
         b_min = (max_x + 64.0, min_y, z - 16.0)
         b_max = (min_x, max_y, z + 32.0)
@@ -199,8 +254,9 @@ def build_nvnm(
     elif defect is not None:
         raise ValueError(f"Unknown defect kind: {defect!r}")
 
-    tris = [t0, t1]
     edges = extra_edges or []
+    for _door_tri, door_magic in doors:
+        assert door_magic == 0, "Non-zero BSNavmeshDoorPortal hash keys are unsupported without map registration"
 
     parts = [
         struct.pack("<IIII", 12, 0xA5E9A03C, worldspace_fid, cell_or_grid),
@@ -210,12 +266,14 @@ def build_nvnm(
         b"".join(struct.pack("<3H3hHH", *t) for t in tris),
         struct.pack("<I", len(edges)),
         b"".join(struct.pack("<IIH", etype, target_fid, target_tri) for etype, target_fid, target_tri in edges),
-        struct.pack("<I", 0),  # doorPortals count
+        struct.pack("<I", len(doors)),
+        b"".join(struct.pack("<HI", door_tri, door_magic) for door_tri, door_magic in doors),
         struct.pack("<I", len(cover_tris)),
         b"".join(struct.pack("<H", ct) for ct in cover_tris),
-        struct.pack("<Iff3f3f", 1, col_len, row_len, *b_min, *b_max),
-        struct.pack("<I", len(grid_tris)) + b"".join(struct.pack("<H", gt) for gt in grid_tris),
+        struct.pack("<Iff3f3f", grid_div, col_len, row_len, *b_min, *b_max),
     ]
+    if grid_div > 0:
+        parts.append(struct.pack("<I", len(grid_tris)) + b"".join(struct.pack("<H", gt) for gt in grid_tris))
     nvnm_bytes = b"".join(parts)
 
     return [
@@ -280,7 +338,7 @@ def main() -> None:
         next_id += count
         return fid
 
-    # Pre-allocate FormIDs cleanly so cross-references (XTEL doors, cells, world) resolve cleanly
+    # Pre-allocate FormIDs cleanly so cross-references (XTEL doors, cells, world, portals) resolve cleanly
     fid_cell_int = alloc()            # 0x01000834 -> NavmeshCrashTestRoom
     fid_npc_walker = alloc()          # 0x01000835 -> NavmeshTestWalker (NPC_)
     fid_wrld = alloc()                # 0x01000836 -> NavmeshCrashTestWorld
@@ -288,6 +346,10 @@ def main() -> None:
     fid_cell_ext = alloc()            # 0x01000838 -> NavmeshCrashTestExt (0,0)
     fid_door_to_ext = alloc()         # 0x01000839 -> Persistent load door in interior
     fid_door_to_int = alloc()         # 0x0100083A -> Persistent return door in exterior
+    fid_cell_sub = alloc()            # 0x0100083B -> NavmeshCrashTestSubCell (2nd interior cell)
+    fid_door_to_sub = alloc()         # 0x0100083C -> Persistent load door in main -> subcell
+    fid_door_from_sub = alloc()       # 0x0100083D -> Persistent return door in subcell -> main
+    fid_navm_deleted = alloc()        # 0x0100083E -> Deleted target NAVM record (flags=0x20)
 
     # -----------------------------------------------------------------------
     # 1. NPC_ GRUP: peaceful sandboxing villager cloned cleanly via TPLT
@@ -398,6 +460,28 @@ def main() -> None:
             rz=math.pi,
             edid="NavmeshTestWalker_Structural",
         ),
+        # Load door against East wall (2388, 0, 0) -> teleports to NavmeshCrashTestSubCell
+        build_refr(
+            fid_door_to_sub,
+            VANILLA_DOOR_LOAD,
+            2388.0,
+            0.0,
+            0.0,
+            rz=math.pi,
+            edid="NavmeshTestDoorToSubCell",
+            xtel=(fid_door_from_sub, -192.0, 0.0, 8.0, math.pi / 2.0),
+            persistent=True,
+        ),
+        # Walker 4 (Far-East Wing): patrols walkable East floor near DoorToSubCell & new defect stations
+        build_achr(
+            alloc(),
+            fid_npc_walker,
+            2048.0,
+            0.0,
+            8.0,
+            rz=math.pi,
+            edid="NavmeshTestWalker_East",
+        ),
     ]
 
     int_temp: list[bytes] = [
@@ -412,23 +496,23 @@ def main() -> None:
         ),
     ]
 
-    # Build enclosed 9 x 3 Nordic chamber: x in [-512 .. +1536], y in [-256, 0, +256]
-    xs = [-512.0, -256.0, 0.0, 256.0, 512.0, 768.0, 1024.0, 1280.0, 1536.0]
+    # Build enclosed 12 x 3 Nordic chamber: x in [-512 .. +2304], y in [-256, 0, +256]
+    xs = [-512.0, -256.0, 0.0, 256.0, 512.0, 768.0, 1024.0, 1280.0, 1536.0, 1792.0, 2048.0, 2304.0]
     int_temp.append(build_refr(alloc(), VANILLA_STAT_NOR_COR_IN, -512.0, 256.0, 0.0, 0.0))
-    int_temp.append(build_refr(alloc(), VANILLA_STAT_NOR_COR_IN, 1536.0, 256.0, 0.0, math.pi / 2.0))
-    int_temp.append(build_refr(alloc(), VANILLA_STAT_NOR_COR_IN, 1536.0, -256.0, 0.0, math.pi))
+    int_temp.append(build_refr(alloc(), VANILLA_STAT_NOR_COR_IN, 2304.0, 256.0, 0.0, math.pi / 2.0))
+    int_temp.append(build_refr(alloc(), VANILLA_STAT_NOR_COR_IN, 2304.0, -256.0, 0.0, math.pi))
     int_temp.append(build_refr(alloc(), VANILLA_STAT_NOR_COR_IN, -512.0, -256.0, 0.0, 1.5 * math.pi))
     int_temp.append(build_refr(alloc(), VANILLA_STAT_NOR_WALL_SIDE, -512.0, 0.0, 0.0, 0.0))
-    int_temp.append(build_refr(alloc(), VANILLA_STAT_NOR_WALL_SIDE, 1536.0, 0.0, 0.0, math.pi))
+    int_temp.append(build_refr(alloc(), VANILLA_STAT_NOR_WALL_SIDE, 2304.0, 0.0, 0.0, math.pi))
     for x in xs[1:-1]:
         int_temp.append(build_refr(alloc(), VANILLA_STAT_NOR_WALL_FRONT, x, 256.0, 0.0, 0.0))
         int_temp.append(build_refr(alloc(), VANILLA_STAT_NOR_MID, x, 0.0, 0.0, 0.0))
         int_temp.append(build_refr(alloc(), VANILLA_STAT_NOR_WALL_FRONT, x, -256.0, 0.0, math.pi))
 
-    for lx in [-384.0, -128.0, 128.0, 512.0, 1024.0, 1408.0]:
+    for lx in [-384.0, -128.0, 128.0, 512.0, 1024.0, 1408.0, 1664.0, 1920.0, 2176.0]:
         int_temp.append(build_refr(alloc(), VANILLA_LIGH_CANDLE, lx, 0.0, 224.0, 0.0))
 
-    # West Obstacle Objects (L_ANIMSTATIC meshes overlapping broken NAVMs)
+    # West & East Obstacle Objects (L_ANIMSTATIC meshes overlapping broken NAVMs)
     int_temp.append(
         build_refr(
             alloc(),
@@ -449,6 +533,17 @@ def main() -> None:
             0.0,
             rz=0.0,
             edid="NavmeshTestObstacle_AnimDoor",
+        )
+    )
+    int_temp.append(
+        build_refr(
+            alloc(),
+            VANILLA_DOOR_ANIM,
+            1600.0,
+            -128.0,
+            0.0,
+            rz=0.0,
+            edid="NavmeshTestObstacle_DoorEast",
         )
     )
 
@@ -582,6 +677,11 @@ def main() -> None:
         ("NAVM_Struct_InvalidBounds",  "invalid_bounds",  832.0, 960.0,  64.0, 192.0),
         ("NAVM_Struct_InvalidSection", "invalid_section", 832.0, 960.0, -192.0, -64.0),
         ("NAVM_Struct_OobGridTri",     "oob_grid_tri",    960.0, 1088.0, -64.0, 64.0),
+        ("NAVM_Struct_TooFewVerts",    "too_few_verts",  1088.0, 1216.0,  64.0, 192.0),
+        ("NAVM_Struct_EmptyTris",      "empty_tris",     1088.0, 1216.0, -192.0, -64.0),
+        ("NAVM_Struct_InvalidCoord",   "invalid_coord",  1536.0, 1664.0,  64.0, 192.0),
+        ("NAVM_Struct_OobDoorTri",     "oob_door_tri",   1536.0, 1664.0, -192.0, -64.0),
+        ("NAVM_Struct_MissingGrid",    "missing_grid",   1664.0, 1792.0,  64.0, 192.0),
     ]
     structural_fids: list[tuple[str, str, int]] = []
     for edid, defect_kind, x0, x1, y0, y1 in structural_specs:
@@ -642,31 +742,279 @@ def main() -> None:
         )
     )
 
-    cell_fid_le = struct.pack("<I", fid_cell_int)
-    cell_children = grup(
-        cell_fid_le,
-        6,
+    fid_navm_valid_east = alloc()
+    int_temp.append(
+        record(
+            b"NAVM",
+            fid_navm_valid_east,
+            build_nvnm(
+                worldspace_fid=0,
+                cell_or_grid=fid_cell_int,
+                min_x=1920.0,
+                max_x=2368.0,
+                min_y=-192.0,
+                max_y=192.0,
+                z=4.0,
+                trigger_null_info=False,
+                edid="NAVM_ValidFloor_East",
+            ),
+        )
+    )
+
+    # Deleted NAVM record (flags=0x00000020) targeted by broken portals below;
+    # NavMesh::Load returns early on Deleted bit so it never crashes LoadNVNM.
+    int_temp.append(
+        record(
+            b"NAVM",
+            fid_navm_deleted,
+            build_nvnm(
+                worldspace_fid=0,
+                cell_or_grid=fid_cell_int,
+                min_x=2048.0,
+                max_x=2176.0,
+                min_y=-192.0,
+                max_y=-64.0,
+                z=4.0,
+                trigger_null_info=False,
+                edid="NAVM_DeletedTarget",
+            ),
+            flags=0x00000020,
+        )
+    )
+
+    # Host 2 (1664..1792, -192..-64): tests null target FormID, deleted target NavMesh,
+    # non-NavMesh target FormID, kEnableDisablePortal (3) + deleted target, AND
+    # preserved kLedgeUp (1) / kLedgeDown (2) control edges.
+    fid_navm_portal_host_all = alloc()
+    int_temp.append(
+        record(
+            b"NAVM",
+            fid_navm_portal_host_all,
+            build_nvnm(
+                worldspace_fid=0,
+                cell_or_grid=fid_cell_int,
+                min_x=1664.0,
+                max_x=1792.0,
+                min_y=-192.0,
+                max_y=-64.0,
+                z=4.0,
+                trigger_null_info=False,
+                edid="NAVM_PortalHost_AllDefects",
+                extra_edges=[
+                    (0, 0x00000000, 0),      # 0: kPortal (0) -> null target FormID
+                    (0, fid_navm_deleted, 0),  # 1: kPortal (0) -> deleted target NavMesh
+                    (0, fid_cell_int, 0),      # 2: kPortal (0) -> target FormID is not a NavMesh
+                    (3, fid_navm_deleted, 0),  # 3: kEnableDisablePortal (3) -> deleted target NavMesh
+                    (1, fid_navm_valid, 0),    # 4: kLedgeUp (1) -> valid control (must NOT strip)
+                    (2, fid_navm_valid, 1),    # 5: kLedgeDown (2) -> valid control (must NOT strip)
+                ],
+                # tri0: all 3 edges linked (extra 0, 1, 2 -> all 3 disconnected)
+                tri0_override=(0, 1, 2, 0, 1, 2, 0x0807, 0x0000),
+                # tri1: edge 0 broken (extra 3), edges 1 & 2 healthy ledges (extra 4, 5 -> stay 0x0806)
+                tri1_override=(2, 3, 0, 3, 4, 5, 0x0807, 0x0000),
+            ),
+        )
+    )
+
+    # Host 3 (1856..1984, 64..192): specifically verifies kEnableDisablePortal (3) for
+    # null target FormID, non-NavMesh target, and OOB target triangle + healthy kPortal control.
+    fid_navm_portal_host_types = alloc()
+    int_temp.append(
+        record(
+            b"NAVM",
+            fid_navm_portal_host_types,
+            build_nvnm(
+                worldspace_fid=0,
+                cell_or_grid=fid_cell_int,
+                min_x=1856.0,
+                max_x=1984.0,
+                min_y=64.0,
+                max_y=192.0,
+                z=4.0,
+                trigger_null_info=False,
+                edid="NAVM_PortalHost_EdgeTypes2",
+                extra_edges=[
+                    (3, 0x00000000, 0),         # 0: kEnableDisablePortal (3) -> null FormID
+                    (3, fid_cell_int, 0),         # 1: kEnableDisablePortal (3) -> non-NavMesh
+                    (3, fid_navm_valid_east, 99), # 2: kEnableDisablePortal (3) -> OOB target tri
+                    (0, fid_navm_valid_east, 0),  # 3: kPortal (0) -> valid control
+                ],
+                tri0_override=(0, 1, 2, 0, 1, 1, 0x0803, 0x0000),
+                tri1_override=(2, 3, 0, 2, 3, 0, 0x0803, 0x0000),
+            ),
+        )
+    )
+
+    # -----------------------------------------------------------------------
+    # 2B. Second Interior Test Cell: NavmeshCrashTestSubCell (3 x 3 chamber)
+    #     Reachable via NavmeshTestDoorToSubCell or `coc NavmeshCrashTestSubCell`
+    # -----------------------------------------------------------------------
+    sub_cell_rec = record(
+        b"CELL",
+        fid_cell_sub,
         [
-            grup(cell_fid_le, 8, int_persist),
-            grup(cell_fid_le, 9, int_temp),
+            sub_zstr(b"EDID", "NavmeshCrashTestSubCell"),
+            sub_zstr(b"FULL", "Navmesh Crash Test SubCell"),
+            sub_u16(b"DATA", 0x0001),
+            sub(b"XCLL", int_xcll),
+            sub_u32(b"LTMP", VANILLA_LTMP_INTERIOR),
+            sub_f32(b"XCLW", -10000.0),
+            sub_u32(b"XCIM", VANILLA_IMGS_INTERIOR),
         ],
     )
+    sub_persist: list[bytes] = [
+        build_refr(
+            fid_door_from_sub,
+            VANILLA_DOOR_LOAD,
+            -340.0,
+            0.0,
+            0.0,
+            rz=0.0,
+            edid="NavmeshTestSubDoorToMain",
+            xtel=(fid_door_to_sub, 2240.0, 0.0, 8.0, -math.pi / 2.0),
+            persistent=True,
+        ),
+        build_achr(
+            alloc(),
+            fid_npc_walker,
+            0.0,
+            64.0,
+            8.0,
+            rz=0.0,
+            edid="NavmeshTestWalker_Sub",
+        ),
+    ]
+    sub_temp: list[bytes] = [
+        build_refr(
+            alloc(),
+            VANILLA_STAT_COC_MARKER,
+            0.0,
+            0.0,
+            8.0,
+            rz=0.0,
+            edid="NavmeshTestSub_COC",
+        ),
+        build_refr(alloc(), VANILLA_STAT_NOR_COR_IN, -256.0, 256.0, 0.0, 0.0),
+        build_refr(alloc(), VANILLA_STAT_NOR_COR_IN, 256.0, 256.0, 0.0, math.pi / 2.0),
+        build_refr(alloc(), VANILLA_STAT_NOR_COR_IN, 256.0, -256.0, 0.0, math.pi),
+        build_refr(alloc(), VANILLA_STAT_NOR_COR_IN, -256.0, -256.0, 0.0, 1.5 * math.pi),
+        build_refr(alloc(), VANILLA_STAT_NOR_WALL_SIDE, -256.0, 0.0, 0.0, 0.0),
+        build_refr(alloc(), VANILLA_STAT_NOR_WALL_SIDE, 256.0, 0.0, 0.0, math.pi),
+        build_refr(alloc(), VANILLA_STAT_NOR_WALL_FRONT, 0.0, 256.0, 0.0, 0.0),
+        build_refr(alloc(), VANILLA_STAT_NOR_MID, 0.0, 0.0, 0.0, 0.0),
+        build_refr(alloc(), VANILLA_STAT_NOR_WALL_FRONT, 0.0, -256.0, 0.0, math.pi),
+        build_refr(alloc(), VANILLA_LIGH_CANDLE, -128.0, 0.0, 224.0, 0.0),
+        build_refr(alloc(), VANILLA_LIGH_CANDLE, 128.0, 0.0, 224.0, 0.0),
+        build_refr(
+            alloc(),
+            VANILLA_CONT_CHEST,
+            -64.0,
+            64.0,
+            0.0,
+            rz=0.0,
+            edid="NavmeshTestSub_Chest",
+        ),
+    ]
+    fid_navm_sub_valid = alloc()
+    sub_temp.append(
+        record(
+            b"NAVM",
+            fid_navm_sub_valid,
+            build_nvnm(
+                worldspace_fid=0,
+                cell_or_grid=fid_cell_sub,
+                min_x=-256.0,
+                max_x=256.0,
+                min_y=-192.0,
+                max_y=192.0,
+                z=4.0,
+                trigger_null_info=False,
+                edid="NAVM_Sub_ValidFloor",
+            ),
+        )
+    )
+    fid_navm_sub_null = alloc()
+    sub_temp.append(
+        record(
+            b"NAVM",
+            fid_navm_sub_null,
+            build_nvnm(
+                worldspace_fid=0,
+                cell_or_grid=fid_cell_sub,
+                min_x=-128.0,
+                max_x=128.0,
+                min_y=-128.0,
+                max_y=128.0,
+                z=4.0,
+                trigger_null_info=True,
+                edid="NAVM_Sub_NullInfo",
+            ),
+        )
+    )
+    fid_navm_sub_struct_extreme = alloc()
+    structural_fids.append(("NAVM_Sub_Struct_ExtremeCoord", "extreme_coord", fid_navm_sub_struct_extreme))
+    sub_temp.append(
+        record(
+            b"NAVM",
+            fid_navm_sub_struct_extreme,
+            build_nvnm(
+                worldspace_fid=0,
+                cell_or_grid=fid_cell_sub,
+                min_x=64.0,
+                max_x=192.0,
+                min_y=64.0,
+                max_y=192.0,
+                z=4.0,
+                trigger_null_info=False,
+                defect="extreme_coord",
+                edid="NAVM_Sub_Struct_ExtremeCoord",
+            ),
+        )
+    )
+    fid_navm_sub_portal_host = alloc()
+    sub_temp.append(
+        record(
+            b"NAVM",
+            fid_navm_sub_portal_host,
+            build_nvnm(
+                worldspace_fid=0,
+                cell_or_grid=fid_cell_sub,
+                min_x=64.0,
+                max_x=192.0,
+                min_y=-192.0,
+                max_y=-64.0,
+                z=4.0,
+                trigger_null_info=False,
+                edid="NAVM_Sub_PortalHost",
+                extra_edges=[
+                    (3, fid_struct_oob_vtx, 0),   # 0: kEnableDisablePortal (3) -> quarantined target
+                    (0, fid_navm_sub_valid, 99),  # 1: kPortal (0) -> OOB target tri in subcell
+                    (0, fid_navm_sub_valid, 0),   # 2: healthy kPortal control
+                ],
+                tri0_override=(0, 1, 2, 0, 1, 1, 0x0803, 0x0000),
+                tri1_override=(2, 3, 0, 2, -1, 0, 0x0801, 0x0000),
+            ),
+        )
+    )
+
+    def make_cell_entry(cell_fid: int, cell_rec: bytes, persist_list: list[bytes], temp_list: list[bytes]) -> tuple[int, int, bytes]:
+        c_le = struct.pack("<I", cell_fid)
+        children = grup(c_le, 6, [grup(c_le, 8, persist_list), grup(c_le, 9, temp_list)])
+        local_idx = cell_fid & 0x00FFFFFF
+        blk = local_idx % 10
+        sblk = (local_idx // 10) % 10
+        return blk, sblk, grup(struct.pack("<I", sblk), 3, [cell_rec, children])
+
+    cell_blocks: dict[int, list[bytes]] = {}
+    for blk, _sblk, sub_grp in [
+        make_cell_entry(fid_cell_int, int_cell_rec, int_persist, int_temp),
+        make_cell_entry(fid_cell_sub, sub_cell_rec, sub_persist, sub_temp),
+    ]:
+        cell_blocks.setdefault(blk, []).append(sub_grp)
     grup_cell = grup(
         b"CELL",
         0,
-        [
-            grup(
-                struct.pack("<I", 0),
-                2,
-                [
-                    grup(
-                        struct.pack("<I", 0),
-                        3,
-                        [int_cell_rec, cell_children],
-                    )
-                ],
-            )
-        ],
+        [grup(struct.pack("<I", blk), 2, sub_groups) for blk, sub_groups in sorted(cell_blocks.items())],
     )
 
     # -----------------------------------------------------------------------
@@ -852,6 +1200,77 @@ def main() -> None:
         )
     )
 
+    fid_navm_ext_struct_grid = alloc()
+    structural_fids.append(("NAVM_Ext_Struct_OobGridTri", "oob_grid_tri", fid_navm_ext_struct_grid))
+    ext_temp.append(
+        record(
+            b"NAVM",
+            fid_navm_ext_struct_grid,
+            build_nvnm(
+                worldspace_fid=fid_wrld,
+                cell_or_grid=0,
+                min_x=1536.0,
+                max_x=1664.0,
+                min_y=1920.0,
+                max_y=2048.0,
+                z=4.0,
+                trigger_null_info=False,
+                defect="oob_grid_tri",
+                edid="NAVM_Ext_Struct_OobGridTri",
+            ),
+        )
+    )
+
+    fid_navm_ext_struct_missing = alloc()
+    structural_fids.append(("NAVM_Ext_Struct_MissingGrid", "missing_grid", fid_navm_ext_struct_missing))
+    ext_temp.append(
+        record(
+            b"NAVM",
+            fid_navm_ext_struct_missing,
+            build_nvnm(
+                worldspace_fid=fid_wrld,
+                cell_or_grid=0,
+                min_x=1536.0,
+                max_x=1664.0,
+                min_y=2080.0,
+                max_y=2208.0,
+                z=4.0,
+                trigger_null_info=False,
+                defect="missing_grid",
+                edid="NAVM_Ext_Struct_MissingGrid",
+            ),
+        )
+    )
+
+    fid_navm_ext_portal_host = alloc()
+    ext_temp.append(
+        record(
+            b"NAVM",
+            fid_navm_ext_portal_host,
+            build_nvnm(
+                worldspace_fid=fid_wrld,
+                cell_or_grid=0,
+                min_x=2304.0,
+                max_x=2432.0,
+                min_y=1984.0,
+                max_y=2112.0,
+                z=4.0,
+                trigger_null_info=False,
+                edid="NAVM_Ext_PortalHost",
+                extra_edges=[
+                    (0, fid_navm_ext_valid, 0),        # 0: healthy kPortal control
+                    (3, fid_navm_ext_valid, 99),       # 1: kEnableDisablePortal (3) -> OOB target tri
+                    (0, fid_navm_ext_struct_grid, 0),  # 2: kPortal (0) -> quarantined target NavMesh
+                    (0, fid_navm_deleted, 0),          # 3: kPortal (0) -> deleted target NavMesh
+                    (0, 0x00000000, 0),                # 4: kPortal (0) -> null target FormID
+                    (3, fid_cell_ext, 0),              # 5: kEnableDisablePortal (3) -> non-NavMesh FormID
+                ],
+                tri0_override=(0, 1, 2, 0, 1, 2, 0x0807, 0x0000),
+                tri1_override=(2, 3, 0, 3, 4, 5, 0x0807, 0x0000),
+            ),
+        )
+    )
+
     ext_fid_le = struct.pack("<I", fid_cell_ext)
     ext_children = grup(ext_fid_le, 6, [grup(ext_fid_le, 9, ext_temp)])
     zero_yx = struct.pack("<hh", 0, 0)
@@ -891,8 +1310,8 @@ def main() -> None:
             sub_zstr(b"CNAM", "DoK"),
             sub_zstr(
                 b"SNAM",
-                "Test room (coc NavmeshCrashTestRoom) & isolated exterior cell "
-                "(coc NavmeshCrashTestExt) for NavmeshInfoCrashFix.",
+                "Expanded test rooms (coc NavmeshCrashTestRoom / NavmeshCrashTestSubCell) & isolated "
+                "exterior cell (coc NavmeshCrashTestExt) for NavmeshInfoCrashFix.",
             ),
             sub_zstr(b"MAST", "Skyrim.esm"),
             sub(b"DATA", struct.pack("<Q", 0)),
@@ -907,23 +1326,32 @@ def main() -> None:
 
     print(f"Wrote {OUT_ESP} ({OUT_ESP.stat().st_size} bytes), nextObjectID=0x{next_obj_id:X}, nodes={total_nodes}")
     print(f"Wrote {OUT_ZIP} ({OUT_ZIP.stat().st_size} bytes)")
-    print("Null-BSNavmeshInfo NAVMs (8):")
+    print("Null-BSNavmeshInfo NAVMs (9):")
     for label, fid in [
         ("NAVM_Broken_BFS (Interior, BFS)", fid_navm_bfs),
         ("NAVM_Broken_BFS_West (Interior, BFS)", fid_navm_bfs2),
         ("NAVM_Broken_ObstacleChest (Interior, Obstacle)", fid_navm_obs_chest),
         ("NAVM_Broken_ObstacleDoor (Interior, Obstacle)", fid_navm_obs_door),
         ("NAVM_Broken_Collection (Interior, Collection)", fid_navm_coll),
+        ("NAVM_Sub_NullInfo (SubCell, BFS/Obstacle)", fid_navm_sub_null),
         ("NAVM_BrokenExt_Collection (Exterior, Collection)", fid_navm_ext_coll),
         ("NAVM_BrokenExt_Obstacle (Exterior, Obstacle)", fid_navm_ext_obs),
         ("NAVM_BrokenExt_BFS (Exterior, BFS)", fid_navm_ext_bfs),
     ]:
         print(f"  0x{fid:08X}  {label}")
-    print("Structural-Defect NAVMs (7, valid BSNavmeshInfo*):")
+    print(f"Structural-Defect NAVMs ({len(structural_fids)}, valid BSNavmeshInfo*):")
     for edid, defect_kind, fid in structural_fids:
         print(f"  0x{fid:08X}  {edid} ({defect_kind})")
-    print("Surgical Portal-Repair Host NAVM (1, healthy host with 2 broken + 1 valid portal):")
-    print(f"  0x{fid_navm_portal_host:08X}  NAVM_ValidPortalHost")
+    print("Surgical Portal-Repair Host NAVMs (5, across Interior, SubCell & Exterior):")
+    for edid, fid in [
+        ("NAVM_ValidPortalHost", fid_navm_portal_host),
+        ("NAVM_PortalHost_AllDefects", fid_navm_portal_host_all),
+        ("NAVM_PortalHost_EdgeTypes2", fid_navm_portal_host_types),
+        ("NAVM_Sub_PortalHost", fid_navm_sub_portal_host),
+        ("NAVM_Ext_PortalHost", fid_navm_ext_portal_host),
+    ]:
+        print(f"  0x{fid:08X}  {edid}")
+    print(f"Deleted Target NAVM (1): 0x{fid_navm_deleted:08X} NAVM_DeletedTarget")
 
 
 if __name__ == "__main__":

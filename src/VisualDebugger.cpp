@@ -251,17 +251,9 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 					return false;
 				}
 				if constexpr (requires(CamT* c) {
-								  c->GetRuntimeData().worldToCam;
-								  c->GetRuntimeData().port;
+								  c->worldToCam;
+								  c->port;
 							  }) {
-					const auto& rd = a_cam->GetRuntimeData();
-					std::memcpy(a_outMatrix, rd.worldToCam, sizeof(float) * 16);
-					ReadNiRectCompat(rd.port, a_outLeft, a_outRight, a_outBottom, a_outTop);
-					return true;
-				} else if constexpr (requires(CamT* c) {
-										 c->worldToCam;
-										 c->port;
-									 }) {
 					std::memcpy(a_outMatrix, a_cam->worldToCam, sizeof(float) * 16);
 					ReadNiRectCompat(a_cam->port, a_outLeft, a_outRight, a_outBottom, a_outTop);
 					return true;
@@ -516,6 +508,7 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 		}
 
 		thread_local bool t_inImGuiFrame = false;
+		thread_local bool t_inRenderScreenspaceUi = false;
 
 		struct ScopedImGuiFrameGuard
 		{
@@ -524,9 +517,18 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 			~ScopedImGuiFrameGuard() noexcept { t_inImGuiFrame = prev; }
 		};
 
+		struct ScopedUiRenderGuard
+		{
+			bool prev{ false };
+			ScopedUiRenderGuard() noexcept : prev(t_inRenderScreenspaceUi) { t_inRenderScreenspaceUi = true; }
+			~ScopedUiRenderGuard() noexcept { t_inRenderScreenspaceUi = prev; }
+		};
+
 		// Render/hook globals (no persistent backbuffer RTV is ever held across frames, so
 		// ResizeBuffers, ResizeBuffers1, and SetFullscreenState can never fail due to our refcount).
 		std::atomic<bool>            g_enabled{ true };
+		std::atomic<bool>            g_nativeUiHookActive{ false };
+		std::atomic<bool>            g_dataLoadedReady{ false };
 		std::atomic<bool>            g_hookInstalled{ false };
 		std::atomic<bool>            g_overlayMenuRegistered{ false };
 		std::atomic<bool>            g_bsInputRegistered{ false };
@@ -1165,7 +1167,9 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 					}
 					const auto        u8 = path.u8string();
 					const std::string utf8Path(reinterpret_cast<const char*>(u8.data()), u8.size());
-					ImFont*           font = a_io.Fonts->AddFontFromFileTTF(utf8Path.c_str(), a_sizePx, nullptr, a_ranges);
+					ImFontConfig fontCfg{};
+					fontCfg.PixelSnapH = true;
+					ImFont*      font = a_io.Fonts->AddFontFromFileTTF(utf8Path.c_str(), a_sizePx, &fontCfg, a_ranges);
 					return font != nullptr;
 				};
 
@@ -1200,7 +1204,9 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 				}
 
 				if (!loaded) {
-					a_io.Fonts->AddFontDefault();
+					ImFontConfig fallbackCfg{};
+					fallbackCfg.PixelSnapH = true;
+					a_io.Fonts->AddFontDefault(&fallbackCfg);
 				}
 			} catch (...) {
 			}
@@ -1222,7 +1228,7 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 			ImVec4* c = st.Colors;
 			c[ImGuiCol_Text] = ImVec4(0.95f, 0.94f, 0.91f, 1.00f);
 			c[ImGuiCol_TextDisabled] = ImVec4(0.62f, 0.60f, 0.58f, 1.00f);
-			c[ImGuiCol_WindowBg] = ImVec4(0.08f, 0.085f, 0.10f, 0.90f);
+			c[ImGuiCol_WindowBg] = ImVec4(0.08f, 0.085f, 0.10f, 0.96f);
 			c[ImGuiCol_Border] = ImVec4(0.45f, 0.44f, 0.42f, 0.65f);
 			c[ImGuiCol_TitleBg] = ImVec4(0.10f, 0.11f, 0.13f, 0.94f);
 			c[ImGuiCol_TitleBgActive] = ImVec4(0.14f, 0.15f, 0.18f, 0.96f);
@@ -1489,6 +1495,51 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 			}
 		};
 
+		void ShutdownImGuiBackend() noexcept
+		{
+			const bool wasReady = g_imguiReady.exchange(false, std::memory_order_acq_rel);
+			if (wasReady && ImGui::GetCurrentContext()) {
+				ImGui_ImplDX11_Shutdown();
+				ImGui_ImplWin32_Shutdown();
+				ImGui::DestroyContext();
+			}
+			g_context.Reset();
+			g_device.Reset();
+			g_gameSwapChain.store(nullptr, std::memory_order_release);
+		}
+
+		[[nodiscard]] std::optional<std::pair<std::uint32_t, std::uint32_t>> QueryBoundRtvExtent(
+			ID3D11DeviceContext*                      a_ctx,
+			Microsoft::WRL::ComPtr<ID3D11RenderTargetView>& a_outRtv) noexcept
+		{
+			a_outRtv.Reset();
+			if (!a_ctx) {
+				return std::nullopt;
+			}
+			Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+			Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv;
+			a_ctx->OMGetRenderTargets(1, &rtv, &dsv);
+			if (!rtv) {
+				return std::nullopt;
+			}
+			Microsoft::WRL::ComPtr<ID3D11Resource> res;
+			rtv->GetResource(&res);
+			if (!res) {
+				return std::nullopt;
+			}
+			Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+			if (FAILED(res.As(&tex)) || !tex) {
+				return std::nullopt;
+			}
+			D3D11_TEXTURE2D_DESC td{};
+			tex->GetDesc(&td);
+			if (td.Width < 320 || td.Height < 240) {
+				return std::nullopt;
+			}
+			a_outRtv = std::move(rtv);
+			return std::pair<std::uint32_t, std::uint32_t>{ td.Width, td.Height };
+		}
+
 		bool InitImGui(IDXGISwapChain* a_swapChain) noexcept
 		{
 			if (!a_swapChain || g_initPermanentlyFailed.load(std::memory_order_acquire)) {
@@ -1526,13 +1577,18 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 				cleanupOnFail();
 				return false;
 			}
-			const auto probe = CreateFrameRenderTarget(a_swapChain);
-			if (!probe.rtv) {
-				cleanupOnFail();
-				return false;
+			std::uint32_t actualW = desc.BufferDesc.Width;
+			std::uint32_t actualH = desc.BufferDesc.Height;
+			if (Microsoft::WRL::ComPtr<ID3D11RenderTargetView> boundRtv;
+			    const auto boundExtent = QueryBoundRtvExtent(g_context.Get(), boundRtv)) {
+				actualW = boundExtent->first;
+				actualH = boundExtent->second;
+			} else if (const auto probe = CreateFrameRenderTarget(a_swapChain); probe.rtv) {
+				actualW = probe.width;
+				actualH = probe.height;
 			}
-			g_backbufferWidth.store(probe.width, std::memory_order_release);
-			g_backbufferHeight.store(probe.height, std::memory_order_release);
+			g_backbufferWidth.store(actualW, std::memory_order_release);
+			g_backbufferHeight.store(actualH, std::memory_order_release);
 
 			IMGUI_CHECKVERSION();
 			ImGui::CreateContext();
@@ -1547,8 +1603,7 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 				std::scoped_lock lock{ s.mutex };
 				lang = s.language;
 			}
-			const std::uint32_t actualH = (probe.height > 0) ? probe.height : desc.BufferDesc.Height;
-			const float         fontSize = VisualLogic::ComputeFontSizeForHeight(actualH);
+			const float fontSize = VisualLogic::ComputeFontSizeForHeight(actualH);
 			LoadLocalizedFont(io, lang, fontSize);
 			ApplySkyrimTheme();
 
@@ -1556,7 +1611,7 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 				cleanupOnFail();
 				return false;
 			}
-			// Disable Win32 IMM32 composition callbacks from the D3D11 Present thread to avoid
+			// Disable Win32 IMM32 composition callbacks from the render thread to avoid
 			// synchronous SendMessage(WM_IME_*) re-entrancy and conflicts with TypeMode/Skyrim hooks.
 			compat::DisablePlatformImeCompat(io, ImGui::GetPlatformIO());
 			if (!ImGui_ImplDX11_Init(g_device.Get(), g_context.Get())) {
@@ -1570,20 +1625,21 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 			if (const auto currentProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(desc.OutputWindow, GWLP_WNDPROC));
 			    currentProc && currentProc != &Hook_WndProc) {
 				g_origWndProc.store(currentProc, std::memory_order_release);
-			}
-			const auto prevProc = reinterpret_cast<WNDPROC>(
-				SetWindowLongPtrW(desc.OutputWindow, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Hook_WndProc)));
-			if (prevProc && prevProc != &Hook_WndProc) {
-				g_origWndProc.store(prevProc, std::memory_order_release);
+				const auto prevProc = reinterpret_cast<WNDPROC>(
+					SetWindowLongPtrW(desc.OutputWindow, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Hook_WndProc)));
+				if (prevProc && prevProc != &Hook_WndProc) {
+					g_origWndProc.store(prevProc, std::memory_order_release);
+				}
 			}
 
 			g_imguiReady.store(true, std::memory_order_release);
 			SKSE::log::info(
-				"NavmeshInfoCrashFix: Visual Debugger initialized (ImGui DX11 {}x{}, font={:.0f}px, language={}).",
-				desc.BufferDesc.Width,
-				desc.BufferDesc.Height,
+				"NavmeshInfoCrashFix: Visual Debugger initialized (ImGui DX11 {}x{}, font={:.0f}px, language={}, mode={}).",
+				actualW,
+				actualH,
 				fontSize,
-				Localization::LanguageCodeName(lang));
+				Localization::LanguageCodeName(lang),
+				g_nativeUiHookActive.load(std::memory_order_acquire) ? "MenuManager::Render" : "DXGI::Present");
 			return true;
 		}
 
@@ -1626,6 +1682,57 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 			return VisualLogic::IsValidCameraMatrixAndPort(a_outMatrix, a_outLeft, a_outRight, a_outBottom, a_outTop);
 		}
 
+		[[nodiscard]] bool IsOsHardwareCursorShowing() noexcept
+		{
+			CURSORINFO ci{};
+			ci.cbSize = sizeof(ci);
+			if (!GetCursorInfo(&ci)) {
+				return false;
+			}
+			return (ci.flags & CURSOR_SHOWING) != 0 && ci.hCursor != nullptr;
+		}
+
+		/**
+		 * Draws a pixel-snapped, DPI-scaled vector pointer strictly on ImGui's foreground draw list
+		 * using 4 non-overlapping convex primitives so interactive windows never hide the cursor.
+		 */
+		void DrawForegroundVectorCursor(const ImVec2& a_mousePos, float a_fontSizePx) noexcept
+		{
+			ImDrawList* fg = ImGui::GetForegroundDrawList();
+			if (!fg) {
+				return;
+			}
+			const float scale = VisualLogic::ComputeForegroundCursorScale(a_fontSizePx);
+			const float ox = std::floor(a_mousePos.x + 0.5f);
+			const float oy = std::floor(a_mousePos.y + 0.5f);
+
+			const ImVec2 pts[7]{
+				{ ox + 0.0f * scale, oy + 0.0f * scale },   // 0: hotspot tip
+				{ ox + 0.0f * scale, oy + 15.5f * scale },  // 1: left bottom edge
+				{ ox + 4.0f * scale, oy + 12.2f * scale },  // 2: left stem notch
+				{ ox + 6.7f * scale, oy + 17.8f * scale },  // 3: tail bottom-left
+				{ ox + 9.1f * scale, oy + 16.7f * scale },  // 4: tail bottom-right
+				{ ox + 6.3f * scale, oy + 11.2f * scale },  // 5: right stem notch
+				{ ox + 11.4f * scale, oy + 11.2f * scale }  // 6: right wing tip
+			};
+
+			// Outer dark border drawn first (inward half cleanly overpainted by ivory fill).
+			fg->AddPolyline(pts, 7, IM_COL32(8, 10, 14, 250), ImDrawFlags_Closed, std::clamp(2.6f * scale, 2.4f, 5.0f));
+
+			constexpr ImU32 kFillCol = IM_COL32(250, 246, 234, 255);
+			fg->AddTriangleFilled(pts[0], pts[1], pts[2], kFillCol);
+			fg->AddTriangleFilled(pts[0], pts[2], pts[5], kFillCol);
+			fg->AddTriangleFilled(pts[0], pts[5], pts[6], kFillCol);
+			fg->AddQuadFilled(pts[2], pts[3], pts[4], pts[5], kFillCol);
+
+			// Subtle inner highlight spine matching the Skyrim gold/ivory HUD theme.
+			fg->AddLine(
+				ImVec2(ox + 1.2f * scale, oy + 2.4f * scale),
+				ImVec2(ox + 7.5f * scale, oy + 16.0f * scale),
+				IM_COL32(215, 185, 110, 145),
+				std::clamp(1.0f * scale, 1.0f, 2.0f));
+		}
+
 		void SyncSkyrimMenuCursorToImGui(ImGuiIO& a_io, bool a_interactiveNow, std::uint32_t a_rtvW, std::uint32_t a_rtvH) noexcept
 		{
 			const float prevClientW = a_io.DisplaySize.x;
@@ -1639,8 +1746,11 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 				a_io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
 			}
 
+			// Disable ImGui's unscaled 1x atlas bitmap cursor; RenderUiWindows renders our crisp
+			// DPI-scaled foreground pointer strictly above interactive windows when needed.
+			a_io.MouseDrawCursor = false;
+
 			if (!a_interactiveNow) {
-				a_io.MouseDrawCursor = false;
 				return;
 			}
 
@@ -1650,7 +1760,6 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 				skyrimCursorOpen = ui->IsMenuOpen(RE::CursorMenu::MENU_NAME);
 				pauseMenuOpen = ui->IsMenuOpen(OverlayPauseMenu::kMenuName);
 			}
-			a_io.MouseDrawCursor = !skyrimCursorOpen;
 
 			if (skyrimCursorOpen || pauseMenuOpen) {
 				const bool ok = compat::SyncMenuCursorCompat(a_io, a_io.DisplaySize.x, a_io.DisplaySize.y);
@@ -1979,8 +2088,8 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 					0,
 					lc.isActive ? 2.2f : 1.5f);
 
-				float       ty = bMin.y + 7.0f;
-				const float tx = bMin.x + 10.0f;
+				float       ty = std::floor(bMin.y + 7.0f);
+				const float tx = std::floor(bMin.x + 10.0f);
 				dl->AddText(ImVec2(tx, ty), isPortal ? IM_COL32(255, 210, 85, 255) : IM_COL32(255, 110, 100, 255), line1);
 				ty += lineH;
 				dl->AddText(ImVec2(tx, ty), IM_COL32(242, 240, 232, 255), line2);
@@ -2054,10 +2163,12 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 			a_cache.hasReturnLocation = s.returnLocation.valid;
 		}
 
-		void RenderUiWindows(RenderFrameSnapshot& a_cache) noexcept
+		void RenderUiWindows(RenderFrameSnapshot& a_cache, bool a_interactiveNow) noexcept
 		{
 			const auto& loc = Localization::GetStrings(a_cache.language);
 			ImGuiIO&    io = ImGui::GetIO();
+			const VisualLogic::Vec2f mousePos{ io.MousePos.x, io.MousePos.y };
+			bool                     mouseOverUiWindow = false;
 
 			// 1. 3D Markers & Labels
 			Render3DMarkers(
@@ -2071,8 +2182,8 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 				io.DisplaySize.x,
 				io.DisplaySize.y);
 
-			// 2. Subtle top-left status pill when findings exist during gameplay
-			if (!a_cache.findings.empty() && IsPureGameplayRendering()) {
+			// 2. Crisp integer-snapped top-left status pill when findings exist during gameplay
+			if (a_cache.settings.showStatusBanner && !a_cache.findings.empty() && IsPureGameplayRendering()) {
 				char banner[256]{};
 				std::snprintf(
 					banner,
@@ -2083,11 +2194,20 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 
 				if (ImDrawList* bg = ImGui::GetBackgroundDrawList()) {
 					const ImVec2 sz = ImGui::CalcTextSize(banner);
-					const ImVec2 p0(18.0f, 16.0f);
-					const ImVec2 p1(p0.x + sz.x + 18.0f, p0.y + sz.y + 10.0f);
-					bg->AddRectFilled(p0, p1, IM_COL32(12, 14, 18, 175), 5.0f);
-					bg->AddRect(p0, p1, IM_COL32(180, 170, 145, 110), 5.0f);
-					bg->AddText(ImVec2(p0.x + 9.0f, p0.y + 5.0f), IM_COL32(242, 240, 232, 245), banner);
+					const float  padX = 10.0f;
+					const float  padY = 6.0f;
+					const float  x0 = 18.0f;
+					const float  y0 = 16.0f;
+					const float  x1 = std::floor(x0 + sz.x + padX * 2.0f + 0.5f);
+					const float  y1 = std::floor(y0 + sz.y + padY * 2.0f + 0.5f);
+					const ImVec2 p0(x0, y0);
+					const ImVec2 p1(x1, y1);
+					bg->AddRectFilled(p0, p1, IM_COL32(10, 12, 16, 240), 4.0f);
+					bg->AddRect(p0, p1, IM_COL32(215, 195, 145, 225), 4.0f, 0, 1.0f);
+					const float tx = std::floor(x0 + padX + 0.5f);
+					const float ty = std::floor(y0 + padY + 0.5f);
+					bg->AddText(ImVec2(tx + 1.0f, ty + 1.0f), IM_COL32(0, 0, 0, 235), banner);
+					bg->AddText(ImVec2(tx, ty), IM_COL32(248, 246, 238, 255), banner);
 				}
 			}
 
@@ -2197,6 +2317,14 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 					}
 					ImGui::Spacing();
 				}
+				const ImVec2 popupPos = ImGui::GetWindowPos();
+				const ImVec2 popupSize = ImGui::GetWindowSize();
+				if (VisualLogic::IsPointInsideRect(
+						mousePos,
+						{ popupPos.x, popupPos.y, popupPos.x + popupSize.x, popupPos.y + popupSize.y },
+						2.0f)) {
+					mouseOverUiWindow = true;
+				}
 				ImGui::End();
 			}
 
@@ -2214,6 +2342,7 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 				if (ImGui::Begin(loc.listTitle, &openFlag, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
 					bool showMarkers = a_cache.settings.show3DMarkers;
 					bool showLabels = a_cache.settings.show3DLabels;
+					bool showBanner = a_cache.settings.showStatusBanner;
 					bool promptOnFind = a_cache.settings.promptOnFinding;
 					bool fNav = a_cache.filterNav;
 					bool fPort = a_cache.filterPort;
@@ -2222,6 +2351,8 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 					changed |= ImGui::Checkbox(loc.chkShow3DMarkers, &showMarkers);
 					ImGui::SameLine();
 					changed |= ImGui::Checkbox(loc.chkShow3DLabels, &showLabels);
+					ImGui::SameLine();
+					changed |= ImGui::Checkbox(loc.chkShowBanner, &showBanner);
 					ImGui::SameLine();
 					changed |= ImGui::Checkbox(loc.chkBrokenNavmeshes, &fNav);
 					ImGui::SameLine();
@@ -2234,6 +2365,7 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 						std::scoped_lock lock{ s.mutex };
 						s.settings.show3DMarkers = showMarkers;
 						s.settings.show3DLabels = showLabels;
+						s.settings.showStatusBanner = showBanner;
 						s.settings.promptOnFinding = promptOnFind;
 						s.filterBrokenNavmesh = fNav;
 						s.filterBrokenPortal = fPort;
@@ -2418,6 +2550,14 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 						openFlag = false;
 					}
 				}
+				const ImVec2 listPos = ImGui::GetWindowPos();
+				const ImVec2 listSize = ImGui::GetWindowSize();
+				if (VisualLogic::IsPointInsideRect(
+						mousePos,
+						{ listPos.x, listPos.y, listPos.x + listSize.x, listPos.y + listSize.y },
+						2.0f)) {
+					mouseOverUiWindow = true;
+				}
 				ImGui::End();
 
 				if (!openFlag) {
@@ -2429,74 +2569,149 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 					SetInteractiveModeActive(false);
 				}
 			}
+
+			// 5. Render foreground cursor strictly on top of interactive panels so Skyrim's pre-ImGui
+			//    Scaleform CursorMenu can never disappear behind the list, popup, or tooltips.
+			if (a_interactiveNow) {
+				bool skyrimCursorOpen = false;
+				if (auto* ui = RE::UI::GetSingleton()) {
+					skyrimCursorOpen = ui->IsMenuOpen(RE::CursorMenu::MENU_NAME);
+				}
+				const bool overAnyUi =
+					mouseOverUiWindow ||
+					io.WantCaptureMouse ||
+					ImGui::IsAnyItemActive() ||
+					ImGui::IsWindowHovered(
+						ImGuiHoveredFlags_AnyWindow |
+						ImGuiHoveredFlags_AllowWhenBlockedByPopup |
+						ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+				const bool osCursorVisible = IsOsHardwareCursorShowing();
+				if (VisualLogic::ShouldDrawForegroundCursor(
+						a_interactiveNow,
+						overAnyUi,
+						skyrimCursorOpen,
+						osCursorVisible,
+						mousePos,
+						io.DisplaySize.x,
+						io.DisplaySize.y)) {
+					DrawForegroundVectorCursor(io.MousePos, ImGui::GetFontSize());
+				}
+			}
+		}
+
+		void RenderFrameOnSwapChain(IDXGISwapChain* a_swapChain, bool a_preferBoundRtv) noexcept
+		{
+			if (!g_enabled.load(std::memory_order_acquire) || !a_swapChain) {
+				return;
+			}
+
+			std::scoped_lock      imguiLock{ ImGuiMutex() };
+			ScopedImGuiFrameGuard frameGuard{};
+
+			if (g_imguiReady.load(std::memory_order_acquire)) {
+				const bool deviceRemoved = g_device && FAILED(g_device->GetDeviceRemovedReason());
+				const bool swapChainChanged = a_swapChain != g_gameSwapChain.load(std::memory_order_relaxed);
+				if (deviceRemoved || swapChainChanged) {
+					SKSE::log::warn(
+						"NavmeshInfoCrashFix: D3D11 device/swapchain reset detected (removed={}, swapped={}); reinitializing Visual Debugger ImGui context.",
+						deviceRemoved ? "true" : "false",
+						swapChainChanged ? "true" : "false");
+					ShutdownImGuiBackend();
+					g_initPermanentlyFailed.store(false, std::memory_order_release);
+				}
+			}
+
+			if (!g_imguiReady.load(std::memory_order_acquire)) {
+				if (!InitImGui(a_swapChain)) {
+					return;
+				}
+			}
+
+			if (!g_imguiReady.load(std::memory_order_acquire) ||
+			    a_swapChain != g_gameSwapChain.load(std::memory_order_relaxed)) {
+				return;
+			}
+
+			const HWND hwnd = g_gameHwnd.load(std::memory_order_relaxed);
+			RECT       clientRc{};
+			const bool windowVisible = hwnd && !IsIconic(hwnd) && GetClientRect(hwnd, &clientRc) &&
+			                           (clientRc.right - clientRc.left) > 0 &&
+			                           (clientRc.bottom - clientRc.top) > 0;
+			if (!windowVisible) {
+				return;
+			}
+
+			auto& cache = RenderCache();
+			SyncRenderSnapshot(cache);
+
+			// Advance pending cross-cell teleport polling even when no overlay UI is drawn.
+			if (cache.hasPendingTp && !g_teleportSnapQueued.exchange(true, std::memory_order_acq_rel)) {
+				if (const auto* tasks = SKSE::GetTaskInterface()) {
+					tasks->AddTask([]() {
+						TryCompletePendingTeleportOnMainThread();
+					});
+				} else {
+					g_teleportSnapQueued.store(false, std::memory_order_release);
+				}
+			}
+
+			const bool interactiveNow = (cache.popupOpen || cache.listOpen) && !IsConsoleOrSystemMenuOpen();
+			if (cache.wasInteractive && !interactiveNow) {
+				compat::ClearStuckInputsCompat(ImGui::GetIO());
+			}
+			cache.wasInteractive = interactiveNow;
+			SetInteractiveModeActive(interactiveNow);
+
+			// Fast-path bypass: zero ImGui or D3D11 work when there is nothing to draw.
+			const bool anythingToDraw =
+				interactiveNow || (!cache.findings.empty() && IsPureGameplayRendering());
+			if (!anythingToDraw || !g_context) {
+				return;
+			}
+
+			Microsoft::WRL::ComPtr<ID3D11RenderTargetView> boundRtv;
+			std::uint32_t                                  targetW = 0;
+			std::uint32_t                                  targetH = 0;
+			if (a_preferBoundRtv) {
+				if (const auto boundExtent = QueryBoundRtvExtent(g_context.Get(), boundRtv)) {
+					targetW = boundExtent->first;
+					targetH = boundExtent->second;
+				}
+			}
+
+			FrameRenderTarget fallbackTarget{};
+			if (!boundRtv) {
+				fallbackTarget = CreateFrameRenderTarget(a_swapChain);
+				if (!fallbackTarget.rtv) {
+					return;
+				}
+				boundRtv = fallbackTarget.rtv;
+				targetW = fallbackTarget.width;
+				targetH = fallbackTarget.height;
+			}
+
+			ImGui_ImplDX11_NewFrame();
+			ImGui_ImplWin32_NewFrame();
+			SyncSkyrimMenuCursorToImGui(ImGui::GetIO(), interactiveNow, targetW, targetH);
+			ImGui::NewFrame();
+
+			RenderUiWindows(cache, interactiveNow);
+
+			ImGui::Render();
+
+			// RAII backup/restore of all 8 MRTs + DSV (exception-safe, zero COM leaks).
+			ScopedRenderTargetsGuard rtvGuard{ g_context.Get() };
+			ID3D11RenderTargetView*  rtvRaw = boundRtv.Get();
+			g_context->OMSetRenderTargets(1, &rtvRaw, nullptr);
+			ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 		}
 
 		HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* a_swapChain, UINT a_syncInterval, UINT a_flags)
 		{
 			try {
-				if (g_enabled.load(std::memory_order_acquire) && a_swapChain && (a_flags & DXGI_PRESENT_TEST) == 0) {
-					if (!g_imguiReady.load(std::memory_order_acquire)) {
-						std::scoped_lock      imguiLock{ ImGuiMutex() };
-						ScopedImGuiFrameGuard frameGuard{};
-						if (!g_imguiReady.load(std::memory_order_relaxed)) {
-							(void)InitImGui(a_swapChain);
-						}
-					}
-					if (g_imguiReady.load(std::memory_order_acquire) &&
-					    a_swapChain == g_gameSwapChain.load(std::memory_order_relaxed)) {
-						const HWND hwnd = g_gameHwnd.load(std::memory_order_relaxed);
-						RECT       clientRc{};
-						const bool windowVisible = hwnd && !IsIconic(hwnd) && GetClientRect(hwnd, &clientRc) &&
-						                           (clientRc.right - clientRc.left) > 0 &&
-						                           (clientRc.bottom - clientRc.top) > 0;
-						if (windowVisible) {
-							std::scoped_lock      imguiLock{ ImGuiMutex() };
-							ScopedImGuiFrameGuard frameGuard{};
-							auto&                 cache = RenderCache();
-							SyncRenderSnapshot(cache);
-
-							// Advance pending cross-cell teleport polling even when no overlay UI is drawn.
-							if (cache.hasPendingTp && !g_teleportSnapQueued.exchange(true, std::memory_order_acq_rel)) {
-								if (const auto* tasks = SKSE::GetTaskInterface()) {
-									tasks->AddTask([]() {
-										TryCompletePendingTeleportOnMainThread();
-									});
-								} else {
-									g_teleportSnapQueued.store(false, std::memory_order_release);
-								}
-							}
-
-							const bool interactiveNow = (cache.popupOpen || cache.listOpen) && !IsConsoleOrSystemMenuOpen();
-							if (cache.wasInteractive && !interactiveNow) {
-								compat::ClearStuckInputsCompat(ImGui::GetIO());
-							}
-							cache.wasInteractive = interactiveNow;
-							SetInteractiveModeActive(interactiveNow);
-
-							// Fast-path bypass: zero ImGui or D3D11 work when there is nothing to draw.
-							const bool anythingToDraw =
-								interactiveNow || (!cache.findings.empty() && IsPureGameplayRendering());
-							if (anythingToDraw && g_context) {
-								const auto frameTarget = CreateFrameRenderTarget(a_swapChain);
-								if (frameTarget.rtv) {
-									ImGui_ImplDX11_NewFrame();
-									ImGui_ImplWin32_NewFrame();
-									SyncSkyrimMenuCursorToImGui(ImGui::GetIO(), interactiveNow, frameTarget.width, frameTarget.height);
-									ImGui::NewFrame();
-
-									RenderUiWindows(cache);
-
-									ImGui::Render();
-
-									// RAII backup/restore of all 8 MRTs + DSV (exception-safe, zero COM leaks).
-									ScopedRenderTargetsGuard rtvGuard{ g_context.Get() };
-									ID3D11RenderTargetView*  rtvRaw = frameTarget.rtv.Get();
-									g_context->OMSetRenderTargets(1, &rtvRaw, nullptr);
-									ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-								}
-							}
-						}
-					}
+				if (!g_nativeUiHookActive.load(std::memory_order_acquire) &&
+				    (a_flags & DXGI_PRESENT_TEST) == 0) {
+					RenderFrameOnSwapChain(a_swapChain, false);
 				}
 			} catch (...) {
 			}
@@ -2633,6 +2848,30 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 		return g_enabled.load(std::memory_order_acquire);
 	}
 
+	void SetNativeUiHookActive(bool a_active) noexcept
+	{
+		g_nativeUiHookActive.store(a_active, std::memory_order_release);
+	}
+
+	void OnRenderScreenspaceUi() noexcept
+	{
+		if (!g_enabled.load(std::memory_order_acquire) ||
+		    !g_dataLoadedReady.load(std::memory_order_acquire) ||
+		    !g_nativeUiHookActive.load(std::memory_order_acquire) ||
+		    t_inRenderScreenspaceUi) {
+			return;
+		}
+
+		try {
+			ScopedUiRenderGuard uiGuard{};
+			if (IDXGISwapChain* liveSwapChain = compat::GetSkyrimSwapChainCompat()) {
+				g_expectedSwapChain.store(liveSwapChain, std::memory_order_release);
+				RenderFrameOnSwapChain(liveSwapChain, true);
+			}
+		} catch (...) {
+		}
+	}
+
 	void OnDataLoaded() noexcept
 	{
 		try {
@@ -2668,7 +2907,12 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 						inputMgr->AddEventSink(&NativeMouseInputSink::GetSingleton());
 					}
 				}
-				(void)InstallD3D11Hook();
+				g_dataLoadedReady.store(true, std::memory_order_release);
+				if (g_nativeUiHookActive.load(std::memory_order_acquire)) {
+					SKSE::log::info("NavmeshInfoCrashFix: Visual Debugger rendering via native MenuManager::Render HUD pass (FrameGen-safe).");
+				} else {
+					(void)InstallD3D11Hook();
+				}
 			}
 		} catch (...) {
 		}
@@ -2835,7 +3079,11 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 			s.findings.push_back(std::move(a_record));
 			++s.findingsVersion;
 
-			if (!a_isStartupPhase && s.settings.enabled && s.settings.promptOnFinding && !s.popupOpen) {
+			if (!a_isStartupPhase &&
+			    s.settings.enabled &&
+			    s.settings.promptOnFinding &&
+			    s.settings.promptOnRepairedPortals &&
+			    !s.popupOpen) {
 				s.popupIsStartupSummary = false;
 				s.popupTargetIndex = newIdx;
 				s.popupPending = true;
@@ -2853,6 +3101,11 @@ namespace NavmeshInfoCrashFix::VisualDebugger
 			auto&            s = State();
 			std::scoped_lock lock{ s.mutex };
 			if (!s.settings.enabled || !s.settings.promptOnFinding || s.findings.empty()) {
+				return;
+			}
+			// Do not interrupt regular gameplay with a modal teleport confirmation when only benign
+			// cross-mesh portal links were auto-repaired (unless bPromptOnRepairedPortals = true).
+			if (a_brokenNavmeshCount == 0 && !s.settings.promptOnRepairedPortals) {
 				return;
 			}
 

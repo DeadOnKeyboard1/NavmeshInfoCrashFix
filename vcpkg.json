@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg/master/scripts/vcpkg.schema.json",
   "name": "navmesh-info-crash-fix",
-  "version-semver": "2.1.0",
+  "version-semver": "2.1.1",
   "description": "Universal SE/AE SKSE plugin preventing null/corrupt BSNavmesh crashes with surgical portal repair and an optional localized 3D visual debugger.",
   "license": "GPL-3.0-or-later",
   "supports": "windows & x64",

@@ -6,11 +6,37 @@ endif()
 
 project(
 	NavmeshInfoCrashFix
-	VERSION 2.1.0
+	VERSION 2.1.1
 	LANGUAGES CXX
 )
 
 option(BUILD_MOD_TESTS "Build standalone host unit tests for navmesh guard logic." ON)
+option(NICF_PRIVACY_PATHMAP "Remap local source and toolchain path prefixes to >DoK< in compiler metadata." ON)
+
+# Remap local workspace/toolchain paths to >DoK< in compiler metadata cleanly (single
+# /experimental:deterministic /pathmap: mapping avoids MSVC PCH crashes on overlapping/multiple maps).
+if(MSVC AND NICF_PRIVACY_PATHMAP AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "19.30")
+	get_filename_component(_nicf_map_root "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
+	string(LENGTH "${_nicf_map_root}" _nicf_parent_len)
+	if(_nicf_parent_len LESS_EQUAL 3)
+		set(_nicf_map_root "${CMAKE_CURRENT_SOURCE_DIR}")
+	endif()
+	file(TO_NATIVE_PATH "${_nicf_map_root}" _nicf_map_native)
+	string(REGEX REPLACE "[\\\\/]+$" "" _nicf_map_native "${_nicf_map_native}")
+	add_compile_options(
+		/experimental:deterministic
+		"/pathmap:${_nicf_map_native}=>DoK<"
+	)
+	if(DEFINED ENV{USERPROFILE} AND NOT "$ENV{USERPROFILE}" STREQUAL "")
+		file(TO_NATIVE_PATH "$ENV{USERPROFILE}" _nicf_user_native)
+		string(REGEX REPLACE "[\\\\/]+$" "" _nicf_user_native "${_nicf_user_native}")
+		string(TOLOWER "${_nicf_map_native}" _nicf_map_lower)
+		string(TOLOWER "${_nicf_user_native}" _nicf_user_lower)
+		if(NOT _nicf_map_lower STREQUAL _nicf_user_lower)
+			add_compile_options("/d1trimfile:${_nicf_user_native}\\")
+		endif()
+	endif()
+endif()
 
 if(MSVC)
 	set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "Embedded")
@@ -105,6 +131,7 @@ if(MSVC)
 		PRIVATE
 			/DEBUG:FULL
 			/PDBALTPATH:%_PDB%
+			/BREPRO
 			/OPT:REF
 			/OPT:ICF
 			/INCREMENTAL:NO
